@@ -30,7 +30,7 @@ logger.info("SketchupMCP Server %s starting up", __version__)
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 2
+PROTOCOL = 3
 
 
 # ───── Typed errors ───────────────────────────────────────────────────────
