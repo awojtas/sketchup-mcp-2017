@@ -41,6 +41,9 @@ jobs:
       - name: Primitive tests
         run: ruby tests/test_create_component.rb
 
+      - name: Instance placement tests
+        run: ruby tests/test_place_instance.rb
+
       - name: Operation nesting tests
         run: ruby tests/test_operations.rb
 

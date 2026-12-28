@@ -62,6 +62,7 @@ def main():
     for tool, args in [
         (server.create_component, {}),
         (server.transform_component, {"id": 7, "translate": [5, 0, 0]}),
+        (server.place_instance, {"definition": "Leg", "position": [5, 0, 0]}),
         (server.set_material, {"id": 7, "material": "red"}),
         (server.delete_component, {"id": 7}),
     ]:
