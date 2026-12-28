@@ -1498,6 +1498,43 @@ MAX_COMPARE_BYTES = 3_750_000
 
 
 @mcp.tool()
+def match_camera(points: List[Dict[str, Any]], image_width: float,
+                 image_height: float) -> str:
+    """Solve the camera a photo was taken from, to snapshot the model alike.
+
+    Instead of finding the angle by trial and error, mark points you can see
+    in both: a corner in the photo, and where that corner is in the model.
+    Pass the result's camera to snapshot(camera=..., width, height from
+    snapshot_size, compare_with=<the photo>) and check the two line up.
+
+    Assumes a level, uncropped photo: up is +Z and the lens centre is the
+    image centre. A tilted or cropped photo shows as a large error, not a
+    wrong answer stated confidently. Nothing in the model changes.
+
+    Args:
+        points: [{pixel: [x, y], model: [x, y, z]}, ...]. pixel counts from
+                the photo's top-left corner, y down; model is in CM. At least
+                3; with exactly 3 the fit is always exact and proves nothing,
+                so mark 4 or more, spread across the photo and at different
+                depths, not all on one line.
+        image_width, image_height: the photo's size in pixels, the space the
+                pixel positions are in.
+
+    Returns camera {eye, target, up, perspective, fov}, the reprojection
+    error in pixels (rms_error_px, max_error_px, point_errors_px in the
+    order given), snapshot_size, alternatives (other cameras that fit about
+    as well) and warnings. Trust it only when the errors are a few pixels.
+    A large error on one point usually means that point is mismarked.
+    """
+    from .camera_match import match_camera as solve
+    try:
+        result = solve(points, image_width, image_height)
+    except ValueError as e:
+        return json.dumps({"success": False, "error": f"match_camera: {e}"})
+    return json.dumps({"success": True, "result": result}, separators=(",", ":"))
+
+
+@mcp.tool()
 def list_definitions(ctx: Context, name_match: Optional[str] = None,
                      include_bounds: bool = True) -> str:
     """List all component definitions in the active model.
