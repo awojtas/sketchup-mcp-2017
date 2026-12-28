@@ -136,5 +136,8 @@ jobs:
       - name: run_script client tests
         run: python3 tests/test_run_script.py
 
+      - name: Resend tests
+        run: python3 tests/test_resend.py
+
       - name: Byte-compile the scripts
         run: python3 -m compileall -q scripts src
