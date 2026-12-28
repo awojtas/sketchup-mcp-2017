@@ -30,7 +30,7 @@ logger.info("SketchupMCP Server %s starting up", __version__)
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 1
+PROTOCOL = 2
 
 
 # ───── Typed errors ───────────────────────────────────────────────────────
@@ -740,6 +740,13 @@ def check_model(ctx: Context, limit: int = 50, max_faces: int = 4000) -> str:
     under by_design_ignored rather than reported. Acting on one would break a
     working window, and SketchUp snaps it back anyway.
 
+    Parts that touch -- stacked posts, the mating faces of a joint -- leave
+    two closed solids back to back on one plane. Each face is buried against
+    the other solid, so nothing flickers; those pairs are counted under
+    touching_ignored. Two solids overlapping flush, facing the same way, are
+    still reported. Solids that share volume without a common face are not
+    detected.
+
     **open shells** -- groups of several faces that do not close into a solid.
     They report no volume and cannot take part in solid operations or export
     cleanly.
@@ -1068,6 +1075,9 @@ def list_definitions(ctx: Context, name_match: Optional[str] = None,
                      include_bounds: bool = True) -> str:
     """List all component definitions in the active model.
 
+    Groups and images have definitions too, and are listed with
+    is_component false.
+
     Args:
         name_match: Case-insensitive regex to filter by name.
         include_bounds: Include per-definition bounds in cm.
@@ -1087,7 +1097,8 @@ def list_instances(ctx: Context, definition_name: Optional[str] = None,
     Args:
         definition_name: Exact definition/group name filter.
         limit: Max entries to return.
-        bounds: Optional {"min":[x,y,z], "max":[x,y,z]} bbox filter (inches).
+        bounds: Optional {"min":[x,y,z], "max":[x,y,z]} bbox filter in centimetres.
+            Both corners are required.
     """
     args: Dict[str, Any] = {"limit": limit}
     if definition_name is not None:
