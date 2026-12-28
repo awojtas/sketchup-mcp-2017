@@ -3346,12 +3346,15 @@ module SU_MCP
         end.map { |d| model.entities.add_instance(d, Geom::Transformation.new) }
         # One purge can leave definitions that were used only inside another
         # it removed.
-        loop do
-          before = defs.length
-          defs.purge_unused
-          break if defs.length == before
+        begin
+          loop do
+            before = defs.length
+            defs.purge_unused
+            break if defs.length == before
+          end
+        ensure
+          holders.each { |h| h.erase! if h.valid? }
         end
-        holders.each { |h| h.erase! if h.valid? }
       end
 
       materials = model.materials.reject { |m| kept_materials.include?(m.name) }
