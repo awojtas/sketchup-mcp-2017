@@ -5162,14 +5162,17 @@ module SU_MCP
         @server = previous
       end
 
-      # A box, or a cylinder, sphere or cone with type:, whose bounding box
-      # starts at position. component: true makes it a shared definition named
-      # name, for instance to place again.
-      def part(name, position, size, type: "cube", material: nil, component: nil, units: "cm")
+      # A box, or a cylinder, sphere, cone or frustum with type:, whose
+      # bounding box starts at position. A frustum needs top_diameter.
+      # component: true makes it a shared definition named name, for instance
+      # to place again.
+      def part(name, position, size, type: "cube", top_diameter: nil, material: nil, component: nil,
+               units: "cm")
         s = scale(units)
         part = entity(call(:create_component,
                            "type" => type, "name" => name, "component" => component,
-                           "position" => lengths(position, s), "dimensions" => lengths(size, s))[:id])
+                           "position" => lengths(position, s), "dimensions" => lengths(size, s),
+                           "top_diameter" => length(top_diameter, s))[:id])
         call(:set_material, "id" => part.entityID, "material" => material) if material
         part
       end
