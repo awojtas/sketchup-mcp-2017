@@ -30,7 +30,7 @@ logger.info("SketchupMCP Server %s starting up", __version__)
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 3
+PROTOCOL = 4
 
 
 # ───── Typed errors ───────────────────────────────────────────────────────
@@ -1115,6 +1115,64 @@ def list_instances(ctx: Context, definition_name: Optional[str] = None,
     if bounds is not None:
         args["bounds"] = bounds
     return _call(ctx, "list_instances", args)
+
+
+@mcp.tool()
+def cut_list(ctx: Context, container_id: Optional[int] = None,
+             units: str = "mm", axes: str = "part") -> str:
+    """List the parts in the model with their sizes, as a woodworker writes them.
+
+    A part is a group or component instance with faces of its own. Assemblies
+    -- containers holding only other containers -- are walked through, not
+    listed. Parts with the same name, material and size share one row, with
+    dimensions largest first: "12 × Slat: 758 × 90 × 20 mm (Oak)".
+
+    Args:
+        container_id: entityID of an assembly (or a single part) to list.
+                      Omit for the whole model.
+        units:        "mm" (default), "cm" or "in". Rows round to 0.1 mm,
+                      0.01 cm or 0.001 in.
+        axes:         "part" (default) measures each part along its own axes,
+                      so a rotated board still reads as its length, width and
+                      thickness. "world" measures it as it sits, which a
+                      rotation inflates.
+
+    Each row carries quantity, name, length, width, thickness, material and
+    the ids of its parts. A part painted in more than one material reports
+    "mixed". loose_faces counts faces outside any group at the top, which
+    belong to no part.
+    """
+    args: Dict[str, Any] = {"units": units, "axes": axes}
+    if container_id is not None:
+        args["container_id"] = container_id
+    return _call(ctx, "cut_list", args, timeout=LONG_TIMEOUT)
+
+
+@mcp.tool()
+def compare_skp(ctx: Context, path: str, container_id: Optional[int] = None) -> str:
+    """Check that the open model still matches a saved .skp, without opening it.
+
+    For a build script and the .skp it produced: proves the script still
+    reproduces the file. Opening the .skp would replace the open model and can
+    raise a save prompt that blocks every tool, so the file is read in as a
+    definition instead, compared, and removed again.
+
+    Args:
+        path:         absolute path to the .skp, on the machine running SketchUp.
+                      It must be saved in SketchUp 2017 format or older.
+        container_id: compare only this group or component (as one top-level
+                      entity) against the whole file. Omit for the whole model.
+
+    Compares group, instance and face counts, overall bounds in mm, and the
+    cut_list rows (part axes, mm). match is true only when all agree.
+    parts.only_in_model / only_in_file / quantity_differs name what changed,
+    with the model's ids. cleanup reports what was removed after the check;
+    anything in left_in_model is still in the model's definitions.
+    """
+    args: Dict[str, Any] = {"path": path}
+    if container_id is not None:
+        args["container_id"] = container_id
+    return _call(ctx, "compare_skp", args, timeout=LONG_TIMEOUT)
 
 
 @mcp.tool()
