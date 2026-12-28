@@ -18,15 +18,15 @@ def check(label, ok, detail = nil)
 end
 
 def near?(actual, expected)
-  actual.zip(expected).all? { |a, b| (a - b).abs < 0.001 }
+  actual.length == expected.length && actual.zip(expected).all? { |a, b| (a - b).abs < 0.001 }
 end
 
 server = SU_MCP::Server.new
 %w[cube cylinder sphere cone].each do |type|
   model = FakeModel.new
   Sketchup.define_singleton_method(:active_model) { model }
-  server.send(:create_component, "type" => type,
-              "position" => [30, -20, 5], "dimensions" => [10, 10, 10])
+  result = server.send(:create_component, "type" => type,
+                       "position" => [30, -20, 5], "dimensions" => [10, 10, 10])
 
   group  = model.active_entities.groups.first
   origin = group.transformation.offset.map { |v| v * 2.54 }
@@ -37,6 +37,15 @@ server = SU_MCP::Server.new
   check("#{type}: its origin is the requested position", near?(origin, [30, -20, 5]), origin.inspect)
   check("#{type}: it still spans the requested space",
         near?(min, [30, -20, 5]) && near?(max, [40, -10, 15]), "#{min.inspect}..#{max.inspect}")
+
+  # Returned so that confirming the part needs no measure round trip.
+  after = result[:result] || {}
+  bounds = after[:bounds_cm] || {}
+  check("#{type}: returns its id", result[:id] == group.entityID && after[:id] == group.entityID, result.inspect)
+  check("#{type}: returns where it is", near?(after[:position_cm] || [], [30, -20, 5]), after[:position_cm].inspect)
+  check("#{type}: returns what it spans",
+        near?(bounds[:min] || [], [30, -20, 5]) && near?(bounds[:max] || [], [40, -10, 15]), bounds.inspect)
+  check("#{type}: returns solid state", after[:manifold] == true && after.key?(:volume_cm3), after.inspect)
 end
 
 puts "\n#{$failures.zero? ? 'ALL TESTS PASSED' : "#{$failures} FAILURE(S)"}"

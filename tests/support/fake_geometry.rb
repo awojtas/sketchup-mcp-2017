@@ -21,6 +21,7 @@ module Geom
     attr_reader :offset
     def initialize(offset); @offset = offset; end
     def self.translation(vector); new([vector.x, vector.y, vector.z]); end
+    def origin; Struct.new(:x, :y, :z).new(*@offset); end
   end
 end
 
@@ -28,6 +29,7 @@ module Sketchup
   class Edge; end
   class Face; end
   class Group; end
+  class ComponentInstance; end
 end
 
 class FakePoint

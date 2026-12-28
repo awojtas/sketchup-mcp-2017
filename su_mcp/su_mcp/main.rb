@@ -40,7 +40,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 4
+    PROTOCOL = 5
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -1181,7 +1181,7 @@ module SU_MCP
         end
         model.commit_operation if own_operation
         committed = true
-        { id: group.entityID, success: true }
+        { id: group.entityID, success: true, result: after_state(group) }
       ensure
         unless committed
           if !own_operation
@@ -1336,11 +1336,14 @@ module SU_MCP
       if entity
         log "Found entity: #{entity.inspect}"
         deleted_id = entity.entityID
+        # Measured before erasing, since nothing can be read from it afterwards,
+        # so the caller can see what was removed. deleted is read back from the
+        # entity rather than assumed.
+        data = measure_data(entity)
         entity.erase!
-        # Return the id rather than nothing. With no payload this serialised to
-        # the bare string "Success", leaving the caller unable to confirm what
-        # was actually deleted.
-        { success: true, id: deleted_id }
+        data[:valid] = entity.valid?
+        data[:deleted] = !data[:valid]
+        { success: true, id: deleted_id, result: data }
       else
         raise "Entity not found"
       end
@@ -1444,7 +1447,7 @@ module SU_MCP
           end
         end
 
-        { success: true, id: entity.entityID }
+        { success: true, id: entity.entityID, result: after_state(entity) }
       else
         raise "Entity not found"
       end
@@ -1667,7 +1670,7 @@ module SU_MCP
           entities.grep(Sketchup::Face).each { |face| face.material = material }
         end
         
-        { success: true, id: entity.entityID }
+        { success: true, id: entity.entityID, result: after_state(entity) }
       else
         raise "Entity not found"
       end
@@ -2014,6 +2017,7 @@ module SU_MCP
         manifold: (entity.manifold? rescue false),
         volume_cm3: (entity.volume > 0 ? (entity.volume * 16.387064).round(3) : nil rescue nil),
         faces: entities.grep(Sketchup::Face).length,
+        position_cm: point_to_cm(entity.transformation.origin),
         bounds_cm: {
           min:  point_to_cm(bounds.min),
           max:  point_to_cm(bounds.max),
@@ -2986,8 +2990,14 @@ module SU_MCP
       entity = model.find_entity_by_id(entity_id)
       raise "No entity with id=#{entity_id}" unless entity
 
+      { success: true, result: measure_data(entity) }
+    end
+
+    # What measure reports. The tools that create or change an entity return
+    # this too, so confirming an edit doesn't cost a measure round trip.
+    def measure_data(entity)
       data = {
-        id: entity_id,
+        id: entity.entityID,
         class: entity.class.name,
         valid: entity.valid?
       }
@@ -3011,7 +3021,18 @@ module SU_MCP
       elsif entity.is_a?(Sketchup::Group)
         data[:group_name] = entity.name
       end
-      { success: true, result: data }
+      data
+    end
+
+    # measure_data, plus solid state where the entity can be a solid.
+    def after_state(entity)
+      data = measure_data(entity)
+      if entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance)
+        stats = solid_stats(entity)
+        data[:manifold]   = stats[:manifold]
+        data[:volume_cm3] = stats[:volume_cm3]
+      end
+      data
     end
 
     # snapshot({ "width": 1600, "height": 1000, "camera": {...optional...}, "antialias": true })
@@ -3581,18 +3602,18 @@ module SU_MCP
           false
         end
 
-        {
-          success: true,
-          result: {
-            # The value itself, not a pre-encoded string: the response is
-            # serialised as a whole, so callers get a typed result rather than
-            # JSON they have to parse a second time.
-            value:   value_ok ? raw_result : nil,
-            stdout:  (captured.string[0, 10_000] rescue nil),
-            inspect: (raw_result.inspect[0, 10_000] rescue raw_result.to_s[0, 10_000]),
-            class:   raw_result.class.name
-          }
-        }
+        # The value itself, not a pre-encoded string: the response is
+        # serialised as a whole, so callers get a typed result rather than JSON
+        # they have to parse a second time. inspect only stands in for a value
+        # that can't be serialised, and stdout only appears when something was
+        # printed; both used to ride along on every call, repeating the value.
+        data = { value: value_ok ? raw_result : nil, class: raw_result.class.name }
+        printed = captured.string
+        data[:stdout] = printed[0, 10_000] unless printed.empty?
+        unless value_ok
+          data[:inspect] = (raw_result.inspect[0, 10_000] rescue raw_result.to_s[0, 10_000])
+        end
+        { success: true, result: data }
       rescue Timeout::Error
         warn "eval_ruby timed out after #{timeout_s}s"
         raise "Ruby evaluation timed out after #{timeout_s}s (hint: pass {\"timeout\": N} to increase)"

@@ -53,6 +53,9 @@ jobs:
       - name: Cut list and compare_skp tests
         run: ruby tests/test_cut_list.rb
 
+      - name: Return value tests
+        run: ruby tests/test_return_values.rb
+
       # Catches a malformed archive layout before a tag does. SketchUp needs
       # the loader, main.rb and extension.json at the archive root; nesting
       # them one level deeper installs silently and then does nothing.
@@ -90,6 +93,9 @@ jobs:
       # Also fails if PROTOCOL differs between the client and the extension.
       - name: Compatibility check tests
         run: python3 tests/test_compatibility.py
+
+      - name: Return value tests
+        run: python3 tests/test_return_values.py
 
       - name: Byte-compile the scripts
         run: python3 -m compileall -q scripts src

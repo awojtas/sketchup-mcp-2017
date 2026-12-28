@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Check what the client hands back for eval_ruby and the editing tools.
+
+eval_ruby's value came back as JSON inside a JSON string inside the MCP text,
+with inspect repeating it, so a short string cost about four times its size in
+escapes. The editing tools returned the raw response, with the payload encoded
+once in the text and again beside it.
+
+Needs no SketchUp -- the connection is replaced with one that returns a canned
+response.
+
+    python tests/test_return_values.py
+"""
+
+import json
+import sys
+from types import SimpleNamespace
+
+from sketchup_mcp import server
+
+failures = []
+
+
+def check(label, ok, detail=""):
+    print(("  PASS  " if ok else "  FAIL  ") + label + (f" -- {detail}" if detail and not ok else ""))
+    if not ok:
+        failures.append(label)
+
+
+class FakeConnection:
+    def __init__(self, structured):
+        self.structured = structured
+
+    def send_command(self, **_kwargs):
+        return {"content": [{"type": "text", "text": json.dumps(self.structured)}],
+                "structured": self.structured}
+
+
+def run(tool, structured, **args):
+    server.get_sketchup_connection = lambda: FakeConnection(structured)
+    return tool(SimpleNamespace(request_id=1), **args)
+
+
+def main():
+    print("eval_ruby returns the value itself")
+    for label, structured, expected in [
+        ("a hash is compact JSON", {"value": {"a": 1}, "class": "Hash"}, '{"a":1}'),
+        ("a string is unquoted", {"value": 'say "hi"', "class": "String"}, 'say "hi"'),
+        ("a number", {"value": 3, "class": "Integer"}, "3"),
+        ("nil", {"value": None, "class": "NilClass"}, "null"),
+        ("inspect stands in when there is no value",
+         {"value": None, "class": "Float", "inspect": "NaN"}, "NaN"),
+    ]:
+        out = run(server.eval_ruby, structured, code="x")
+        check(label, out == expected, repr(out))
+
+    out = run(server.eval_ruby, {"value": 3, "class": "Integer", "stdout": "hi\n"}, code="x")
+    check("stdout follows in its own block", out == ["3", "stdout:\nhi\n"], repr(out))
+
+    print("\nediting tools return the payload once")
+    after = {"id": 7, "position_cm": [5, 0, 0], "bounds_cm": {"min": [5, 0, 0]}}
+    for tool, args in [
+        (server.create_component, {}),
+        (server.transform_component, {"id": 7, "translate": [5, 0, 0]}),
+        (server.set_material, {"id": 7, "material": "red"}),
+        (server.delete_component, {"id": 7}),
+    ]:
+        out = json.loads(run(tool, after, **args))
+        check(f"{tool.__name__}: result is the entity", out == {"success": True, "result": after}, repr(out))
+
+    print()
+    if failures:
+        print(f"{len(failures)} FAILED")
+        return 1
+    print("all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
