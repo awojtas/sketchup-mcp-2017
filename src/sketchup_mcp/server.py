@@ -28,7 +28,7 @@ logger = logging.getLogger("SketchupMCPServer")
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 8
+PROTOCOL = 9
 
 # Stamped from the release tag at install time, so it can't drift from it.
 try:
@@ -769,8 +769,17 @@ def check_model(ctx: Context, limit: int = 50, max_faces: int = 4000,
     two closed solids back to back on one plane. Each face is buried against
     the other solid, so nothing flickers; those pairs are counted under
     touching_ignored. Two solids overlapping flush, facing the same way, are
-    still reported. Solids that share volume without a common face are not
-    detected.
+    still reported.
+
+    **interpenetrations** -- closed parts that share volume, with or without
+    a common face: a tenon running past the bottom of its mortise into the
+    next part, parts placed through each other, a part duplicated in place.
+    Parts inside assemblies are compared too; a part's own sub-containers,
+    such as hardware set into a board, are not compared against it. Parts
+    that only touch are not reported. overlap_cm is the extent of the
+    evidence found, an approximation of the shared region. pairs_skipped
+    counts overlapping pairs left unchecked when the work budget ran out;
+    those are unknown, not clean.
 
     **open shells** -- groups of several faces that do not close into a solid.
     They report no volume and cannot take part in solid operations or export
