@@ -12,6 +12,7 @@ module Sketchup
   # The extension tells a group from a component by class.
   class Group; end
   class ComponentInstance; end
+  class ComponentDefinition; end
 end
 
 module UI

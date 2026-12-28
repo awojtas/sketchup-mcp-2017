@@ -17,17 +17,19 @@ def check(label, ok, detail = nil)
   $failures += 1 unless ok
 end
 
-class FakeDefinition
+class FakeDefinition < Sketchup::ComponentDefinition
   attr_reader :name, :instances, :entities
   def initialize(name); @name = name; @instances = []; @entities = FakeEntities.new; end
 end
 
 class FakeInstance < Sketchup::ComponentInstance
-  attr_reader :definition, :entityID
+  attr_reader :definition, :entityID, :parent
   @@next_id = 100
-  def initialize(definition)
+  # parent is the definition the instance sits in; :model for the top level.
+  def initialize(definition, parent = :model)
     @entityID = (@@next_id += 1)
     @definition = definition
+    @parent = parent
     definition.instances << self
   end
 
@@ -39,9 +41,17 @@ class FakeInstance < Sketchup::ComponentInstance
   end
 end
 
-def slats(count)
+def slats(count, parent = :model)
   definition = FakeDefinition.new("Slat")
-  (1..count).map { FakeInstance.new(definition) }
+  (1..count).map { FakeInstance.new(definition, parent) }
+end
+
+# A door, its own definition's only instance, inside a cabinet placed
+# `cabinets` times.
+def door_in_cabinets(cabinets)
+  cabinet = FakeDefinition.new("Cabinet")
+  placed = (1..cabinets).map { FakeInstance.new(cabinet) }
+  [slats(1, cabinet)[0], placed]
 end
 
 server = SU_MCP::Server.new
@@ -185,6 +195,73 @@ boards = result.is_a?(Hash) ? result[:result][:boards] : []
 check("only the board that was split off reports made_unique",
       boards.length == 2 && boards[0][:made_unique] == "Slat#1" && !boards[1].key?(:made_unique),
       result.inspect)
+
+puts "
+cut_pocket on a part nested in a repeated component (#95)"
+
+door, cabinets = door_in_cabinets(2)
+err = pocket(server, door)
+check("refused without all_instances",
+      err.is_a?(String) && err.include?("Cabinet") && err.include?("2 places"), err.inspect)
+check("refusal names the enclosing instances",
+      err.is_a?(String) && cabinets.all? { |c| err.include?("##{c.entityID}") }, err.inspect)
+check("refusal cuts nothing", $cut_into.nil?)
+
+door, _cabinets = door_in_cabinets(2)
+err = pocket(server, door, "make_unique" => true)
+check("make_unique is refused: it cannot split the enclosing component",
+      err.is_a?(String) && err.include?("Cabinet") && $cut_into.nil?, err.inspect)
+
+door, cabinets = door_in_cabinets(3)
+result = pocket(server, door, "all_instances" => true)
+check("all_instances cuts the door",
+      result.is_a?(Hash) && $cut_into.equal?(door.definition.entities), result.inspect)
+check("all_instances reports every copy and the enclosing component",
+      result.is_a?(Hash) && result[:result][:instances_affected] == 3 &&
+        result[:result][:shared_parents] == [{ definition: "Cabinet", instance_ids: cabinets.map(&:entityID) }],
+      result.inspect)
+
+# Two drawers sharing a definition in a cabinet placed twice: four drawers.
+cabinet = FakeDefinition.new("Cabinet")
+2.times { FakeInstance.new(cabinet) }
+drawers = slats(2, cabinet)
+result = pocket(server, drawers[0], "all_instances" => true)
+check("counts multiply through the nesting",
+      result.is_a?(Hash) && result[:result][:instances_affected] == 4, result.inspect)
+
+# The door's cabinet sits in a room placed twice, beside a second, loose
+# cabinet: the door shows up three times.
+room = FakeDefinition.new("Room")
+2.times { FakeInstance.new(room) }
+cabinet = FakeDefinition.new("Cabinet")
+FakeInstance.new(cabinet, room)
+FakeInstance.new(cabinet)
+door = slats(1, cabinet)[0]
+err = pocket(server, door)
+check("counts every route up to the model",
+      err.is_a?(String) && err.include?("3 places") && err.include?("Room"), err.inspect)
+
+cabinet = FakeDefinition.new("Cabinet")
+FakeInstance.new(cabinet)
+door = slats(1, cabinet)[0]
+result = pocket(server, door)
+check("a part inside a component placed once is cut without a flag",
+      result.is_a?(Hash) && !result[:result].key?(:instances_affected), result.inspect)
+
+cabinet = FakeDefinition.new("Cabinet")
+2.times { FakeInstance.new(cabinet) }
+pair = slats(2, cabinet)
+result = pocket(server, pair[0], "make_unique" => true)
+check("make_unique on a nested shared part is still refused",
+      result.is_a?(String) && result.include?("Cabinet"), result.inspect)
+
+cabinet = FakeDefinition.new("Cabinet")
+2.times { FakeInstance.new(cabinet) }
+legs = slats(4, cabinet)
+rail = slats(1)[0]
+err = finger(joiner, legs[0], rail, "make_unique" => true)
+check("a joint into a board in a repeated component is refused",
+      err.is_a?(String) && err.include?("Cabinet"), err.inspect)
 
 puts
 if $failures.zero?
