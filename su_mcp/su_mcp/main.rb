@@ -2675,21 +2675,22 @@ module SU_MCP
       unique = params["make_unique"] == true
       raise "#{tool}: pass all_instances or make_unique, not both" if all && unique
 
+      split = instances.length > 1 && (unique || entity.is_a?(Sketchup::Group))
+      copies = split ? around : placements(entity.definition)
       parents = repeated_parents(entity)
       if around > 1 && !all
         named = parents.map { |d|
           "'#{d.name}' (#{listed_ids(d.instances)})"
         }.join(", ")
         raise "#{tool}: ##{entity.entityID} sits inside #{named}, so it is in " \
-              "#{placements(entity.definition)} places in the model and changing " \
-              "its geometry changes every one. " +
+              "#{copies} places in the model and changing its geometry changes " \
+              "every one. " +
               (unique ? "make_unique splits off only the part, not the component around it. " : "") +
               "Pass all_instances: true to change every one, or to change one, " \
               "make that copy of the enclosing component unique first and edit " \
               "the part inside it, which then has a new id."
       end
 
-      split = instances.length > 1 && (unique || entity.is_a?(Sketchup::Group))
       if instances.length > 1 && !split && !all
         others = instances.reject { |i| i.equal?(entity) }
         raise "#{tool}: ##{entity.entityID} is one of #{instances.length} instances of " \
@@ -2701,7 +2702,7 @@ module SU_MCP
       { split: split,
         instances: split || instances.length < 2 ? nil : instances.to_a,
         parents: parents,
-        copies: split ? around : placements(entity.definition) }
+        copies: copies }
     end
 
     # How many places a definition's contents show up in the model: once per
