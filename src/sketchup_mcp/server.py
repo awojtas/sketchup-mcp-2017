@@ -613,8 +613,8 @@ def create_finger_joint(
 
     Position the two boards FIRST so their ends overlap by the depth of the
     joint -- that overlap is the joint, and everything else is derived from
-    it. The boards must meet end to end along one axis; one passing through
-    the other is rejected.
+    it. End to end and corners (box, drawer, frame) both work. One board
+    passing through the other is rejected.
 
     Args:
         board1_id, board2_id: entityIDs of the two boards. board1 keeps the
@@ -649,7 +649,8 @@ def create_mortise_tenon(
     """Cut a mortise and tenon joint between two boards.
 
     Position the two boards FIRST so the tenon board's end overlaps the
-    mortise board by the depth of the joint.
+    mortise board by the depth of the joint. It can enter anywhere along the
+    mortise board, such as a rail near the top of a post.
 
     Args:
         mortise_id: entityID of the board that gets the socket.
@@ -690,7 +691,7 @@ def create_dovetail(
 
     Position the two boards FIRST so their ends overlap by the depth of the
     joint -- for a through dovetail that overlap is the thickness of the
-    mating board.
+    mating board. End to end and corners (box, drawer) both work.
 
     Args:
         tail_id:  entityID of the board that keeps the tails. They flare

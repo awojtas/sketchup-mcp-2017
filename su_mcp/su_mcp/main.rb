@@ -1751,6 +1751,32 @@ module SU_MCP
       face.pushpull(depth_inches * inward)
     end
 
+    # Draw a cut profile on a face of a solid, returning the face it makes.
+    #
+    # The points must run the same way round as the face they lie on. When they
+    # ran the other way and the profile shared one edge with the face, SketchUp
+    # laid the new face on top instead of splitting the old one, and pushing it
+    # in left the solid open.
+    def draw_profile(entities, points)
+      host = entities.grep(Sketchup::Face).find do |face|
+        points.all? { |p| p.distance_to_plane(face.plane).abs < 0.001 }
+      end
+      points = points.reverse if host && (host.normal % winding_normal(points)) < 0
+      entities.add_face(points)
+    end
+
+    # The way a loop of points faces, by the right-hand rule.
+    def winding_normal(points)
+      sum = [0.0, 0.0, 0.0]
+      points.each_with_index do |p, i|
+        q = points[(i + 1) % points.length]
+        sum[0] += (p.y - q.y) * (p.z + q.z)
+        sum[1] += (p.z - q.z) * (p.x + q.x)
+        sum[2] += (p.x - q.x) * (p.y + q.y)
+      end
+      Geom::Vector3d.new(sum[0], sum[1], sum[2])
+    end
+
     # Cut a prismatic pocket into a solid by drawing a profile on one of its
     # faces and pushing inward -- exactly the gesture a person uses in SketchUp.
     #
@@ -1794,7 +1820,7 @@ module SU_MCP
       # detached slab rather than cutting.
       pts = points.map { |p| world_cm_to_local(target, p) }
 
-      face = entities.add_face(pts)
+      face = draw_profile(entities, pts)
       raise "Could not create a face from those points -- they must be coplanar " \
             "and describe a non-degenerate profile" unless face
 
@@ -2342,24 +2368,34 @@ module SU_MCP
       { :min => min, :max => max }
     end
 
-    # The axis along which the boards approach each other. Taken from the
-    # separation of their centres rather than guessed from a face normal:
-    # if the boards meet end to end, that separation is unambiguous.
-    def joint_axis(a, b)
-      ca = bounds_centre_cm(world_bounds_cm(a))
-      cb = bounds_centre_cm(world_bounds_cm(b))
-      sep = (0..2).map { |i| (cb[i] - ca[i]).abs }
-      axis = sep.index(sep.max)
-
-      rival = ((0..2).to_a - [axis]).map { |i| sep[i] }.max
-      if sep[axis] <= 1e-6 || rival > sep[axis] * 0.5
-        raise "Cannot tell which way the boards meet: their centres are " \
-              "separated by #{sep.map { |v| v.round(2) }} cm on x/y/z, which " \
-              "is ambiguous. Joinery expects two boards meeting along one " \
-              "axis; position them so they are offset mainly on a single one."
+    # The axis a board enters the joint along, and where its end is, or nil if
+    # no end of it is in the overlap. An end is in the overlap when the board
+    # stops there on one side and carries on past it on the other. In a box
+    # corner that is a different axis for each board. Where several qualify,
+    # the board's length is the one it carries on furthest along.
+    def joint_end(board, overlap)
+      box = world_bounds_cm(board)
+      ends = (0..2).map do |i|
+        before = overlap[:min][i] - box[:min][i]
+        after  = box[:max][i] - overlap[:max][i]
+        next if (before > 1e-3) == (after > 1e-3)
+        { :axis => i, :beyond => [before, after].max,
+          :plane    => before > after ? overlap[:max][i] : overlap[:min][i],
+          :shoulder => before > after ? overlap[:min][i] : overlap[:max][i] }
       end
+      ends.compact.max_by { |e| e[:beyond] }
+    end
 
-      axis
+    # The side of the overlap, on one axis, that is also a face of the board.
+    # A profile drawn anywhere else would be inside the wood.
+    def joint_face(board, overlap, axis)
+      box = world_bounds_cm(board)
+      [:max, :min].each do |side|
+        return overlap[side][axis] if (box[side][axis] - overlap[side][axis]).abs < 1e-3
+      end
+      raise "board ##{board.entityID} has no face to cut from on the " \
+            "#{AXIS_NAMES[axis]} axis: line the boards up so that their edges " \
+            "are flush there."
     end
 
     # A profile in the plane perpendicular to `normal_axis`, built from
@@ -2384,7 +2420,7 @@ module SU_MCP
     # the caller wraps the whole set in a single abortable operation.
     def apply_joint_cut(entity, points_world_cm, depth_cm)
       entities = entity.is_a?(Sketchup::Group) ? entity.entities : entity.definition.entities
-      face = entities.add_face(points_world_cm.map { |p| world_cm_to_local(entity, p) })
+      face = draw_profile(entities, points_world_cm.map { |p| world_cm_to_local(entity, p) })
       raise "Could not create a cut profile on ##{entity.entityID}: the " \
             "profile must be coplanar and lie on one face of the board." unless face
       pushpull_into(face, entities, depth_cm / 2.54)
@@ -2403,7 +2439,11 @@ module SU_MCP
     # placed on the wrong board, cuts that missed the overlap, gaps, and
     # the two halves interpenetrating -- every failure mode the old
     # implementations shipped with.
-    def build_joint(params, name, id_keys, extra_keys)
+    #
+    # `enters` lists the roles whose end may define the joint, in order of
+    # preference: a tenon has to be the end of the tenon board, but fingers
+    # can follow either.
+    def build_joint(params, name, id_keys, extra_keys, enters)
       model = Sketchup.active_model
       raise "No active model" unless model
       reject_unknown_params!(params, id_keys + extra_keys, name)
@@ -2425,25 +2465,21 @@ module SU_MCP
         end
       end
 
-      axis    = joint_axis(a, b)
       overlap = joint_overlap_cm(a, b)
+      ends = {}
+      [a, b].each { |board| ends[board.entityID] = joint_end(board, overlap) }
+      entering = enters.map { |key| key == id_keys[0] ? a : b }.find { |board| ends[board.entityID] }
+      unless entering
+        raise "The boards do not meet at an end: #{enters.join(' or ')} must " \
+              "have one end inside the other board, by the depth of the joint. " \
+              "Here one passes through the other or sits wholly inside it."
+      end
+
+      other = entering.equal?(a) ? b : a
+      main  = ends[entering.entityID]
+      axis  = main[:axis]
       j0 = overlap[:min][axis]
       j1 = overlap[:max][axis]
-
-      # The board sitting lower on the joint axis reaches up to the far side
-      # of the overlap; the higher one starts at the near side. Anything else
-      # is one board passing through another, not two boards meeting.
-      a_is_low = bounds_centre_cm(world_bounds_cm(a))[axis] <
-                 bounds_centre_cm(world_bounds_cm(b))[axis]
-      low = a_is_low ? a : b
-      high = a_is_low ? b : a
-      unless (world_bounds_cm(low)[:max][axis] - j1).abs < 1e-3 &&
-             (world_bounds_cm(high)[:min][axis] - j0).abs < 1e-3
-        raise "The boards do not meet end to end on the #{AXIS_NAMES[axis]} " \
-              "axis -- one passes through the other rather than butting " \
-              "against it. The joint region must be the end of one board " \
-              "overlapping the end of the other."
-      end
 
       others = (0..2).to_a - [axis]
       across = if params["across"]
@@ -2461,22 +2497,19 @@ module SU_MCP
                end
       through = (others - [across])[0]
 
-      # Each board's cuts start from its own end face and run inward. Bind
-      # this to the board, not to a position, so a planner that says "cut
-      # the socket into the mortise board" cannot silently cut the other one.
-      end_plane      = {}
-      shoulder_plane = {}
-      end_plane[low.entityID]       = j1
-      shoulder_plane[low.entityID]  = j0
-      end_plane[high.entityID]      = j0
-      shoulder_plane[high.entityID] = j1
+      # Cuts along the joint axis start from the entering board's end, and from
+      # the face of the other board that it enters through. Bind this to the
+      # board, not to a position, so a planner that says "cut the socket into
+      # the mortise board" cannot silently cut the other one.
+      end_plane      = { entering.entityID => main[:plane],    other.entityID => main[:shoulder] }
+      shoulder_plane = { entering.entityID => main[:shoulder], other.entityID => main[:plane] }
 
       frame = {
         :axis => axis, :across => across, :through => through,
-        :j0 => j0, :j1 => j1, :depth => j1 - j0,
+        :depth => j1 - j0, :overlap => overlap, :ends => ends,
         :a0 => overlap[:min][across], :a1 => overlap[:max][across],
         :t0 => overlap[:min][through], :t1 => overlap[:max][through],
-        :a => a, :b => b, :low => low, :high => high,
+        :a => a, :b => b,
         :end_plane => end_plane, :shoulder_plane => shoulder_plane
       }
 
@@ -2542,7 +2575,8 @@ module SU_MCP
     # Box joint: alternating square fingers across the width of the joint.
     def create_finger_joint(params)
       build_joint(params, "create_finger_joint",
-                  %w[board1_id board2_id], %w[fingers across]) do |f, p|
+                  %w[board1_id board2_id], %w[fingers across],
+                  %w[board1_id board2_id]) do |f, p|
         count = (p["fingers"] || 5).to_i
         raise "fingers must be at least 2" if count < 2
 
@@ -2553,11 +2587,21 @@ module SU_MCP
           # board1 keeps the even bands, board2 the odd ones, so between
           # them they fill the overlap exactly once.
           board = i.odd? ? f[:a] : f[:b]
+
+          # Cut in from the board's own end, which in a corner is not on the
+          # joint axis for both of them.
+          own = f[:ends][board.entityID]
+          if own && own[:axis] != f[:across]
+            axis, plane = own[:axis], own[:plane]
+          else
+            axis, plane = f[:axis], f[:end_plane][board.entityID]
+          end
+          rest = ((0..2).to_a - [axis, f[:across]])[0]
+          low, high = f[:overlap][:min], f[:overlap][:max]
           cuts << [board,
-                   joint_rect(f[:axis], f[:across], f[:through],
-                              f[:end_plane][board.entityID],
-                              u0, u0 + width, f[:t0], f[:t1]),
-                   f[:depth]]
+                   joint_rect(axis, f[:across], rest, plane,
+                              u0, u0 + width, low[rest], high[rest]),
+                   high[axis] - low[axis]]
         end
         cuts
       end
@@ -2567,7 +2611,8 @@ module SU_MCP
     # stub left on the other by cutting its four shoulders away.
     def create_mortise_tenon(params)
       build_joint(params, "create_mortise_tenon",
-                  %w[mortise_id tenon_id], %w[width height across]) do |f, p|
+                  %w[mortise_id tenon_id], %w[width height across],
+                  %w[tenon_id]) do |f, p|
         span_a = f[:a1] - f[:a0]
         span_t = f[:t1] - f[:t0]
         w = (p["width"]  || span_a / 2.0).to_f
@@ -2618,7 +2663,8 @@ module SU_MCP
     # thickness -- prismatic, and therefore no Pro requirement.
     def create_dovetail(params)
       build_joint(params, "create_dovetail",
-                  %w[tail_id pin_id], %w[tails angle across]) do |f, p|
+                  %w[tail_id pin_id], %w[tails angle across],
+                  %w[tail_id]) do |f, p|
         count = (p["tails"] || 2).to_i
         raise "tails must be at least 1" if count < 1
         angle = (p["angle"] || 10.0).to_f
@@ -2640,6 +2686,8 @@ module SU_MCP
         shoulder = f[:shoulder_plane][tail_board.entityID]
         tip      = f[:end_plane][tail_board.entityID]
         thickness = f[:t1] - f[:t0]
+        tail_face = joint_face(tail_board, f[:overlap], f[:through])
+        pin_face  = joint_face(pin_board, f[:overlap], f[:through])
 
         tails = (0...count).map do |k|
           lo_edge = f[:a0] + (2 * k + 1) * unit
@@ -2665,7 +2713,7 @@ module SU_MCP
           e0 = (i == 0) ? r[0] : r[0] + splay
           e1 = (i == regions.length - 1) ? r[1] : r[1] - splay
           cuts << [tail_board,
-                   joint_profile(f[:through], f[:axis], f[:across], f[:t1],
+                   joint_profile(f[:through], f[:axis], f[:across], tail_face,
                                  [[shoulder, r[0]], [tip, e0],
                                   [tip, e1], [shoulder, r[1]]]),
                    thickness]
@@ -2674,7 +2722,7 @@ module SU_MCP
         # Sockets in the pin board, exactly the tail shapes.
         tails.each do |t|
           cuts << [pin_board,
-                   joint_profile(f[:through], f[:axis], f[:across], f[:t1],
+                   joint_profile(f[:through], f[:axis], f[:across], pin_face,
                                  [[shoulder, t[0]], [tip, t[0] - splay],
                                   [tip, t[1] + splay], [shoulder, t[1]]]),
                    thickness]
