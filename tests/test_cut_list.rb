@@ -74,9 +74,18 @@ def next_id; $next_id += 1; end
 module Sketchup
   Vertex = Struct.new(:position)
 
+  class Edge
+    attr_reader :faces
+    def initialize; @faces = []; end
+  end
+
   class Face
-    attr_reader :material
-    def initialize(points, material = nil); @points = points; @material = material; end
+    attr_reader :material, :edges
+    def initialize(points, material = nil, edges = nil)
+      @points, @material = points, material
+      @edges = edges || points.map { Edge.new }
+      @edges.each { |e| e.faces << self }
+    end
     def vertices; @points.map { |p| Vertex.new(Geom::Point3d.new(*p)) }; end
     def bounds; @points.inject(Geom::BoundingBox.new) { |bb, p| bb.add(Geom::Point3d.new(*p)) }; end
   end
@@ -171,11 +180,22 @@ def check(label, ok, detail = nil)
   $failures += 1 unless ok
 end
 
-# A board's faces, in inches, from a size in mm.
+# A board's six faces, in inches, from a size in mm, sharing their edges as
+# a closed solid's do.
 def board(size_mm)
   x, y, z = size_mm.map { |v| v / 25.4 }
-  [Sketchup::Face.new([[0, 0, 0], [x, 0, 0], [x, y, 0], [0, y, 0]]),
-   Sketchup::Face.new([[0, 0, z], [x, 0, z], [x, y, z], [0, y, z]])]
+  corners = [[0, 0, 0], [x, 0, 0], [x, y, 0], [0, y, 0], [0, 0, z], [x, 0, z], [x, y, z], [0, y, z]]
+  edges = {}
+  [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]].map do |q|
+    shared = (0...4).map { |i| edges[[q[i], q[(i + 1) % 4]].sort] ||= Sketchup::Edge.new }
+    Sketchup::Face.new(q.map { |i| corners[i] }, nil, shared)
+  end
+end
+
+# One upright face, like the default template's scale figure.
+def figure(width_mm, height_mm)
+  x, z = width_mm / 25.4, height_mm / 25.4
+  [Sketchup::Face.new([[0, 0, 0], [x, 0, 0], [x, 0, z], [0, 0, z]], Sketchup::Material.new("Skin"))]
 end
 
 # A bench: 12 slats, one of them turned 30 degrees, and two legs as component
@@ -211,7 +231,7 @@ result = server.send(:cut_list, {})
 check("one row per part size, largest dimension first",
       labels(result) == ["2 × Leg: 450 × 60 × 60 mm", "12 × Slat: 758 × 90 × 20 mm (Oak)"], labels(result).inspect)
 check("a turned board keeps its own size", result[:result][:rows][1][:ids].length == 12)
-check("loose faces at the top are counted, not listed", result[:result][:loose_faces] == 2, result[:result][:loose_faces])
+check("loose faces at the top are counted, not listed", result[:result][:loose_faces] == 6, result[:result][:loose_faces])
 check("the assembly itself is not a part", result[:result][:part_count] == 14, result[:result][:part_count])
 
 world = server.send(:cut_list, "axes" => "world")
@@ -225,8 +245,82 @@ check("a container and other units", labels(inches).include?("12 × Slat: 29.843
 single = server.send(:cut_list, "container_id" => assembly.entities.first.entityID)
 check("a container that is itself a part lists itself", labels(single) == ["1 × Slat: 758 × 90 × 20 mm (Oak)"], labels(single).inspect)
 
+check("no stock plan unless stock lengths are given",
+      result[:result][:stock].none? { |s| s.key?(:boards) } && !result[:result].key?(:kerf), result[:result][:stock].inspect)
+stock = result[:result][:stock].map { |s| [s[:section], s[:material], s[:pieces], s[:total_length], s[:linear_m]] }
+check("stock groups rows by section and material, thickest first",
+      stock == [["60 × 60", nil, 2, 900, 0.9], ["90 × 20", "Oak", 12, 9096, 9.096]], stock.inspect)
+
+chris = Sketchup::ComponentDefinition.new("Chris", figure(579.2, 1765.2))
+$model.definitions << chris
+person = $model.entities.add_instance(chris, Geom::Transformation.new)
+with_figure = server.send(:cut_list, {})[:result]
+check("a flat figure is not a part", labels(:result => with_figure) == labels(result), labels(:result => with_figure).inspect)
+check("it is listed under not_solid instead",
+      with_figure[:not_solid].map { |r| [r[:label], r[:ids]] } == [["1 × Chris: 1765.2 × 579.2 × 0 mm (Skin)", [person.entityID]]],
+      with_figure[:not_solid].inspect)
+check("and left out of part_count and the stock",
+      with_figure[:part_count] == 14 && with_figure[:stock] == result[:result][:stock], with_figure[:part_count])
+shell = board([300, 200, 50])
+lid = shell.pop
+lid.edges.each { |e| e.faces.delete(lid) }
+tray = Sketchup::Group.new("Tray", shell, Geom::Transformation.new)
+$model.entities << tray
+check("an open shell is not solid either",
+      server.send(:cut_list, {})[:result][:not_solid].map { |r| r[:name] } == ["Chris", "Tray"])
+$model.entities.delete(tray)
+
+planned = server.send(:cut_list, "stock_lengths" => [3600, 2400, 3000], "kerf" => 3)[:result]
+slats = planned[:stock].find { |s| s[:material] == "Oak" }
+check("the plan buys the least length over the stock lengths",
+      slats[:buy] == [{ :length => 2400.0, :count => 4 }], slats[:buy].inspect)
+check("each board lists its cuts and offcut, kerf between pieces",
+      slats[:boards] == [{ :length => 2400.0, :count => 4, :cuts => [758, 758, 758], :offcut => 120.0 }], slats[:boards].inspect)
+check("waste is kerf and offcuts against what is bought",
+      slats[:bought_length] == 9600 && slats[:waste] == 504 && slats[:waste_percent] == 5.3, slats.inspect)
+check("stock lengths and kerf are echoed", planned[:stock_lengths] == [2400.0, 3000.0, 3600.0] && planned[:kerf] == 3.0)
+
+short = server.send(:cut_list, "stock_lengths" => [600, 700])[:result]
+slats = short[:stock].find { |s| s[:material] == "Oak" }
+legs = short[:stock].find { |s| s[:material].nil? }
+check("a piece longer than any stock length is reported, not planned",
+      slats[:too_long].map { |t| [t[:length], t[:ids].sort] } == [[758, result[:result][:rows][1][:ids].sort]],
+      slats[:too_long].inspect)
+check("and nothing is bought for it", slats[:buy].empty? && slats[:waste] == 0, slats.inspect)
+check("the rest of the model is still planned", legs[:buy] == [{ :length => 600.0, :count => 2 }], legs.inspect)
+exact = server.send(:cut_list, "stock_lengths" => [900])[:result][:stock].find { |s| s[:material].nil? }
+check("kerf defaults to 0", exact[:boards] == [{ :length => 900.0, :count => 1, :cuts => [450, 450], :offcut => 0.0 }], exact[:boards].inspect)
+
+md = server.send(:cut_list, "format" => "markdown", "stock_lengths" => [2400, 3000, 3600], "kerf" => 3)[:result]
+check("markdown comes back as text alone", md.keys.sort == [:axes, :format, :part_count, :text, :units], md.keys.inspect)
+text = md[:text]
+check("markdown has the parts table", text.include?("| 12 | Slat | 758 | 90 | 20 | Oak |"), text)
+check("markdown lists the figure apart", text.include?("## Not solid") && text.include?("| 1 | Chris | 1765.2 | 579.2 | 0 | Skin |"), text)
+check("markdown has the stock summary", text.include?("| 90 × 20 | Oak | 12 | 9096 | 9.096 | 4 × 2400 | 504 | 5.3 |"), text)
+check("markdown has the cutting plan", text.include?("- 90 × 20 Oak: 4 × 2400: 758, 758, 758 (offcut 120)"), text)
+
+person.name = '=HYPERLINK("x")'
+csv = server.send(:cut_list, "format" => "csv")[:result][:text]
+check("csv has a parts block and a stock block", csv.split("\n\n").length == 2, csv)
+check("csv rows", csv.include?(%q{12,"Slat",758,90,20,"Oak","yes"}) && csv.include?(%q{"90 × 20","Oak",12,9096,9.096}), csv)
+check("csv quotes and defuses a formula-like name", csv.include?(%q{1,"'=HYPERLINK(""x"")",1765.2,579.2,0,"Skin","no"}), csv)
+person.name = " \t=1+1;\r\n=2"
+csv = server.send(:cut_list, "format" => "csv")[:result][:text]
+check("csv flattens control characters and defuses a formula after spaces", csv.include?(%q{1,"'  =1+1; =2",}), csv)
+person.name = 'a\|<img src=x>`[x](y)' + "\n#"
+text = server.send(:cut_list, "format" => "markdown")[:result][:text]
+check("markdown escapes what would break the table or carry markup",
+      text.include?('| 1 | a\\\\\|\<img src=x\>\`\[x\](y) # |'), text)
+person.erase!
+$model.definitions.delete(chris)
+
 [[{ "units" => "furlong" }, "units must be"], [{ "axes" => "diagonal" }, "axes must be"],
- [{ "container_id" => 999_999 }, "No group or component"], [{ "unit" => "mm" }, "unknown argument"]].each do |args, message|
+ [{ "container_id" => 999_999 }, "No group or component"], [{ "unit" => "mm" }, "unknown argument"],
+ [{ "format" => "xlsx" }, "format must be"], [{ "kerf" => 3 }, "kerf needs stock_lengths"],
+ [{ "stock_lengths" => [] }, "stock_lengths must be"], [{ "stock_lengths" => [2400, "3000"] }, "stock_lengths must be"],
+ [{ "stock_lengths" => [2400, 0] }, "stock_lengths must be"], [{ "stock_lengths" => 2400 }, "stock_lengths must be"],
+ [{ "stock_lengths" => (1..21).map { |i| i * 100 } }, "stock_lengths must be"],
+ [{ "stock_lengths" => [2400], "kerf" => -1 }, "kerf must be"]].each do |args, message|
   begin
     server.send(:cut_list, args)
     check("refuses #{args.inspect}", false, "it ran")
