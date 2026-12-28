@@ -40,7 +40,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 12
+    PROTOCOL = 13
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -1866,6 +1866,36 @@ module SU_MCP
           raise "Pass either position (absolute) or translate (relative), not both"
         end
 
+        # Checked before anything moves, so a refusal leaves the part untouched.
+        triple = lambda { |v| v.is_a?(Array) && v.length == 3 && v.all? { |n| n.is_a?(Numeric) && n.to_f.finite? } }
+        if params["rotation"] && !triple.call(params["rotation"])
+          raise "rotation must be [rx, ry, rz] in degrees, got #{params['rotation'].inspect}"
+        end
+        if params["rotation"] && params["axis"]
+          raise "Pass either rotation (about X, Y and Z) or axis with angle, not both"
+        end
+        if params["axis"]
+          axis = params["axis"]
+          unless triple.call(axis) && axis.any? { |n| n != 0 }
+            raise "axis must be a direction [dx, dy, dz], not all zero, got #{axis.inspect}"
+          end
+          unless params["angle"].is_a?(Numeric) && params["angle"].to_f.finite?
+            raise "axis needs angle, in degrees, got #{params['angle'].inspect}"
+          end
+        elsif params.key?("angle")
+          raise "angle needs axis, the direction to turn about"
+        end
+        pivot = nil
+        if params["pivot"]
+          unless triple.call(params["pivot"])
+            raise "pivot must be [x, y, z] in cm, got #{params['pivot'].inspect}"
+          end
+          unless params["rotation"] || params["axis"]
+            raise "pivot only applies to a turn: pass rotation, or axis with angle"
+          end
+          pivot = Geom::Point3d.new(*params["pivot"].map { |n| n.to_f / 2.54 })
+        end
+
         before_transform = entity.respond_to?(:transformation) ? entity.transformation : nil
         before_origin = before_transform ? before_transform.origin : nil
         # Checked after every step below, so rotation and scale are covered too.
@@ -1890,31 +1920,28 @@ module SU_MCP
           entity.transform!(Geom::Transformation.translation(target - before_origin))
         end
         
-        # Handle rotation (in degrees)
+        # Handle rotation (in degrees). Each turn is about axes through pivot
+        # when given, else through the bounds centre as it stands at that step.
         if params["rotation"]
           rot = params["rotation"]
-          log "Rotating by #{rot.inspect} degrees"
-          
-          # Convert to radians
-          x_rot = rot[0] * Math::PI / 180
-          y_rot = rot[1] * Math::PI / 180
-          z_rot = rot[2] * Math::PI / 180
-          
-          # Apply rotations
-          if rot[0] != 0
-            rotation = Geom::Transformation.rotation(entity.bounds.center, Geom::Vector3d.new(1, 0, 0), x_rot)
-            entity.transform!(rotation)
+          log "Rotating by #{rot.inspect} degrees about #{pivot ? pivot.inspect : 'the bounds centre'}"
+
+          [[0, Geom::Vector3d.new(1, 0, 0)], [1, Geom::Vector3d.new(0, 1, 0)],
+           [2, Geom::Vector3d.new(0, 0, 1)]].each do |index, vector|
+            next if rot[index] == 0
+            entity.transform!(Geom::Transformation.rotation(pivot || entity.bounds.center, vector,
+                                                            rot[index].to_f * Math::PI / 180))
           end
-          
-          if rot[1] != 0
-            rotation = Geom::Transformation.rotation(entity.bounds.center, Geom::Vector3d.new(0, 1, 0), y_rot)
-            entity.transform!(rotation)
-          end
-          
-          if rot[2] != 0
-            rotation = Geom::Transformation.rotation(entity.bounds.center, Geom::Vector3d.new(0, 0, 1), z_rot)
-            entity.transform!(rotation)
-          end
+        end
+
+        if params["axis"]
+          axis = params["axis"]
+          log "Rotating by #{params['angle']} degrees about #{axis.inspect} through " \
+              "#{pivot ? pivot.inspect : 'the bounds centre'}"
+          entity.transform!(Geom::Transformation.rotation(
+            pivot || entity.bounds.center,
+            Geom::Vector3d.new(axis[0].to_f, axis[1].to_f, axis[2].to_f),
+            params["angle"].to_f * Math::PI / 180))
         end
         
         # Handle scale
