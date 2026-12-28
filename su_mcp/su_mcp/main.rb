@@ -40,7 +40,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 15
+    PROTOCOL = 16
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -1660,7 +1660,7 @@ module SU_MCP
     end
 
     COMPONENT_TYPES = %w[cube cylinder sphere cone frustum]
-    COMPONENT_PARAMS = %w[type position dimensions units name component top_diameter]
+    COMPONENT_PARAMS = %w[type position dimensions units name component top_diameter top_dimensions]
 
     # Round parts are inscribed polygons of this many sides, so they come out
     # a little under true volume: about 1.1% for a cylinder, cone or frustum.
@@ -1745,6 +1745,16 @@ module SU_MCP
         raise ArgumentError, "top_diameter is only for a frustum, not a #{type}"
       end
 
+      top = spec["top_dimensions"]
+      unless top.nil?
+        raise ArgumentError, "top_dimensions is only for a cube, not a #{type}" unless type == "cube"
+        unless top.is_a?(Array) && top.length == 2 &&
+               top.all? { |v| v.is_a?(Numeric) && v.to_f.finite? && v > 0 }
+          raise ArgumentError, "top_dimensions must be [x, y], the size of the top face, each " \
+                               "greater than 0, got #{top.inspect}"
+        end
+      end
+
       round = { "cylinder" => 2, "cone" => 2, "frustum" => 2, "sphere" => 3 }[type]
       if round && dims.first(round).map(&:to_f).uniq.length > 1
         raise ArgumentError, "a #{type}'s first #{round} dimensions are its diameter and must be " \
@@ -1782,8 +1792,30 @@ module SU_MCP
 
       case params["type"]
       when "cube"
-        face = entities.add_face([0, 0, 0], [dims[0], 0, 0], [dims[0], dims[1], 0], [0, dims[1], 0])
-        extrude_up(face, dims[2])
+        if params["top_dimensions"]
+          # A square taper. Both ends are centred on the wider of the two along
+          # each axis, so position stays the corner of the bounds when the top
+          # flares out past the base.
+          top = params["top_dimensions"].map { |v| v.to_f * scale }
+          wide = [[dims[0], top[0]].max, [dims[1], top[1]].max]
+          rect = lambda do |size, z|
+            x0 = (wide[0] - size[0]) / 2.0
+            y0 = (wide[1] - size[1]) / 2.0
+            [[x0, y0, z], [x0 + size[0], y0, z], [x0 + size[0], y0 + size[1], z], [x0, y0 + size[1], z]]
+          end
+          base = rect.call(dims, 0)
+          crown = rect.call(top, dims[2])
+          centre = [wide[0] / 2.0, wide[1] / 2.0, dims[2] / 2.0]
+          loops = [base, crown] + (0...4).map { |i| j = (i + 1) % 4; [base[i], base[j], crown[j], crown[i]] }
+          loops.each do |points|
+            face = entities.add_face(points)
+            out = points[0].zip(centre).map { |a, b| a - b }
+            face.reverse! if face.normal % Geom::Vector3d.new(out[0], out[1], out[2]) < 0
+          end
+        else
+          face = entities.add_face([0, 0, 0], [dims[0], 0, 0], [dims[0], dims[1], 0], [0, dims[1], 0])
+          extrude_up(face, dims[2])
+        end
       when "cylinder"
         # add_circle rather than loose points, so SketchUp knows the rim is an arc.
         circle = entities.add_circle([radius, radius, 0], up, radius, ROUND_SEGMENTS)

@@ -22,8 +22,8 @@ def near?(actual, expected)
 end
 
 server = SU_MCP::Server.new
-{ "cube" => {}, "cylinder" => {}, "sphere" => {}, "cone" => {},
-  "frustum" => { "top_diameter" => 6 } }.each do |type, extra|
+[["cube", {}], ["cylinder", {}], ["sphere", {}], ["cone", {}],
+ ["frustum", { "top_diameter" => 6 }], ["cube", { "top_dimensions" => [6, 8] }]].each do |type, extra|
   model = FakeModel.new
   Sketchup.define_singleton_method(:active_model) { model }
   result = server.send(:create_component, { "type" => type,

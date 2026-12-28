@@ -28,7 +28,7 @@ logger = logging.getLogger("SketchupMCPServer")
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 15
+PROTOCOL = 16
 
 # Stamped from the release tag at install time, so it can't drift from it.
 try:
@@ -423,7 +423,8 @@ def create_component(
     units: str = "cm",
     name: Optional[str] = None,
     component: bool = False,
-    top_diameter: Optional[float] = None
+    top_diameter: Optional[float] = None,
+    top_dimensions: Optional[List[float]] = None
 ) -> str:
     """Create a primitive as a Group in SketchUp, in one undo step.
 
@@ -440,6 +441,13 @@ def create_component(
                     dimensions [4.5, 4.5, 24], top_diameter 3 standing on its
                     foot. A top wider than the base flares, and then the
                     part's x and y extents are the top's.
+        top_dimensions: [x, y] of a cube's top face, centred over the base
+                    that dimensions gives, making a square taper with hard
+                    edges; refused for any other type. A mid-century leg
+                    4.5 cm square narrowing to 3 cm is type "cube",
+                    dimensions [4.5, 4.5, 24], top_dimensions [3, 3]. Where
+                    the top is wider than the base it flares, and the part's
+                    extent on that axis is the top's.
         units:      "cm" (default) or "in" to supply SketchUp internal units.
         name:       optional name for the new group.
         component:  make the part a component instead of a group, with a
@@ -474,6 +482,8 @@ def create_component(
         args["component"] = True
     if top_diameter is not None:
         args["top_diameter"] = top_diameter
+    if top_dimensions is not None:
+        args["top_dimensions"] = top_dimensions
     return _call(ctx, "create_component", args)
 
 @mcp.tool()
@@ -980,6 +990,7 @@ def create_components(ctx: Context, items: List[Dict[str, Any]]) -> str:
                {"type": "cube"|"cylinder"|"sphere"|"cone"|"frustum",
                 "position": [x, y, z], "dimensions": [x, y, z],
                 "top_diameter": a frustum's, in the same units,
+                "top_dimensions": a tapered cube's [x, y] top, likewise,
                 "units": "cm" (default) or "in", "name": optional,
                 "component": optional, true to share a definition}
 
