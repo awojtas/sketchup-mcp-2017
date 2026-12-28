@@ -182,4 +182,4 @@ The archive layout is load-bearing. SketchUp needs `su_mcp.rb`, `su_mcp/main.rb`
 
 ## Merge policy
 
-human — a person reviews and merges every PR.
+auto — agents squash-merge their own PRs once CI is green (see Merging above).
