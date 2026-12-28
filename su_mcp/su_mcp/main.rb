@@ -1535,7 +1535,11 @@ module SU_MCP
           # Export as SketchUp file
           export_path = File.join(temp_dir, "#{filename}.skp")
           log "Exporting to SketchUp file: #{export_path}"
-          model.save(export_path)
+          # Not save, which is Save As: it moved the open model to this temp
+          # file, so the user's own file silently stopped being updated.
+          unless model.save_copy(export_path) && File.exist?(export_path)
+            raise "SketchUp could not save a copy to #{export_path}"
+          end
           
         when "obj"
           # Export as OBJ file
