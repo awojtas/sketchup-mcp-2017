@@ -8,6 +8,10 @@ module Sketchup
   def self.require(*); true; end
   def self.send_action(*); true; end
   def self.register_extension(*); true; end
+
+  # The extension tells a group from a component by class.
+  class Group; end
+  class ComponentInstance; end
 end
 
 module UI

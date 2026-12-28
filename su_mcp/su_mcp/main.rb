@@ -2183,8 +2183,9 @@ module SU_MCP
       model = Sketchup.active_model
       raise "No active model" unless model
 
-      reject_unknown_params!(params, %w[id points depth], "cut_pocket")
+      reject_unknown_params!(params, %w[id points depth all_instances make_unique], "cut_pocket")
       target = resolve_solid(model, params["id"], "target")
+      shared = shared_edit_plan(target, params, "cut_pocket")
       points = params["points"]
       unless points.is_a?(Array) && points.length >= 3
         raise "points must be an array of at least 3 [x, y, z] coordinates in cm, " \
@@ -2194,13 +2195,14 @@ module SU_MCP
       depth_cm = params["depth"].to_f
       raise "depth must be greater than 0" unless depth_cm > 0
 
-      entities = target.is_a?(Sketchup::Group) ? target.entities : target.definition.entities
       before = solid_stats(target)
 
       # Wrap the whole cut so a failed one is a no-op. Detecting a bad result
       # and then leaving it in the model -- telling the caller to run undo_last
       # -- makes the caller clean up after us.
       own = begin_operation(model, "MCP cut_pocket")
+      shared = apply_shared_edit_plan(target, shared)
+      entities = target.is_a?(Sketchup::Group) ? target.entities : target.definition.entities
 
       # Caller works in world-space centimetres, matching the bounds measure
       # reports; SketchUp geometry is inches in the group's OWN space. Those
@@ -2242,7 +2244,7 @@ module SU_MCP
                         (before[:volume_cm3] - after[:volume_cm3]).round(3) : nil),
           before: before,
           after: after
-        }
+        }.merge(shared_edit_result(target, shared))
       }
     ensure
       # Any raise above -- profile off the surface, cut removed nothing,
@@ -2423,6 +2425,55 @@ module SU_MCP
       entity
     end
 
+    # What an edit to entity's geometry does about the other instances of its
+    # definition: nil when there are none, :make_unique to split entity off
+    # first, or every instance the edit will change.
+    #
+    # Every instance of a component shares its definition, so cutting one
+    # cuts them all. Sometimes that is meant -- four identical legs -- but it
+    # is the classic way to wreck a model by accident, so it is refused unless
+    # the caller says which. A copied group is made unique, as SketchUp does
+    # when one is edited by hand.
+    def shared_edit_plan(entity, params, tool)
+      instances = entity.definition.instances
+      return nil if instances.length < 2
+      return :make_unique if entity.is_a?(Sketchup::Group)
+
+      all = params["all_instances"] == true
+      unique = params["make_unique"] == true
+      raise "#{tool}: pass all_instances or make_unique, not both" if all && unique
+      return :make_unique if unique
+      return instances.to_a if all
+
+      others = instances.reject { |i| i.equal?(entity) }.map { |i| "##{i.entityID}" }
+      listed = others.length > 10 ? others.first(10).join(", ") + " and #{others.length - 10} more" : others.join(", ")
+      raise "#{tool}: ##{entity.entityID} is one of #{instances.length} instances of " \
+            "'#{entity.definition.name}' (also #{listed}), so changing its geometry " \
+            "changes all of them. Pass make_unique: true to change only this one, " \
+            "or all_instances: true to change every one."
+    end
+
+    # Run inside the edit's operation, so a failed edit takes it back too.
+    # Returns the plan as carried out: nil once an earlier split has left
+    # entity the only instance.
+    def apply_shared_edit_plan(entity, plan)
+      return plan unless plan == :make_unique
+      return nil if entity.definition.instances.length < 2
+      entity.make_unique
+      plan
+    end
+
+    # Said in the result whenever the edit reached past entity, or split it off.
+    def shared_edit_result(entity, plan)
+      if plan.is_a?(Array)
+        { instances_affected: plan.length, instance_ids: plan.map(&:entityID) }
+      elsif plan == :make_unique && entity.is_a?(Sketchup::ComponentInstance)
+        { made_unique: entity.definition.name }
+      else
+        {}
+      end
+    end
+
     # Enough to tell whether an operation did what the caller intended.
     # SketchUp works in inches internally; 1 in3 = 16.387064 cm3.
     def solid_stats(entity)
@@ -2471,7 +2522,7 @@ module SU_MCP
     # Anything else is refused rather than guessed at, and a sweep that does
     # not leave a smaller solid is rolled back.
     def chamfer_edges(params)
-      reject_unknown_params!(params, %w[id edges distance], "chamfer_edges")
+      reject_unknown_params!(params, %w[id edges distance all_instances make_unique], "chamfer_edges")
       distance_cm = params["distance"].to_f
       raise "distance must be greater than 0 (cm)" unless distance_cm > 0
       size = distance_cm / 2.54
@@ -2481,7 +2532,7 @@ module SU_MCP
     end
 
     def fillet_edges(params)
-      reject_unknown_params!(params, %w[id edges radius segments], "fillet_edges")
+      reject_unknown_params!(params, %w[id edges radius segments all_instances make_unique], "fillet_edges")
       radius_cm = params["radius"].to_f
       raise "radius must be greater than 0 (cm)" unless radius_cm > 0
       segments = (params["segments"] || 8).to_i
@@ -2508,7 +2559,7 @@ module SU_MCP
       model = Sketchup.active_model
       raise "No active model" unless model
       target = resolve_solid(model, params["id"], "target")
-      entities = target.is_a?(Sketchup::Group) ? target.entities : target.definition.entities
+      shared = shared_edit_plan(target, params, tool)
 
       wanted = params["edges"]
       unless wanted.is_a?(Array) && !wanted.empty? &&
@@ -2527,6 +2578,8 @@ module SU_MCP
       committed = false
       own = begin_operation(model, "MCP #{tool}")
       begin
+        shared = apply_shared_edit_plan(target, shared)
+        entities = target.is_a?(Sketchup::Group) ? target.entities : target.definition.entities
         chains.each do |chain|
           # Found afresh for each chain: an earlier sweep may have split edges.
           path = chain.map { |a, b| find_edge(entities, a, b, to_world) }
@@ -2608,7 +2661,7 @@ module SU_MCP
                         (before[:volume_cm3] - after[:volume_cm3]).round(3) : nil),
           before: before,
           after: after
-        }
+        }.merge(shared_edit_result(target, shared))
       }
     end
 
@@ -2796,7 +2849,7 @@ module SU_MCP
     def build_joint(params, name, id_keys, extra_keys, enters)
       model = Sketchup.active_model
       raise "No active model" unless model
-      reject_unknown_params!(params, id_keys + extra_keys + %w[verbose], name)
+      reject_unknown_params!(params, id_keys + extra_keys + %w[verbose all_instances make_unique], name)
 
       role_a, role_b = id_keys.map { |k| k.sub(/_id\z/, "") }
       a = resolve_solid(model, params[id_keys[0]], role_a)
@@ -2804,6 +2857,13 @@ module SU_MCP
       if a.entityID == b.entityID
         raise "#{name}: #{id_keys[0]} and #{id_keys[1]} are the same entity " \
               "(##{a.entityID})"
+      end
+      shared = { a.entityID => shared_edit_plan(a, params, name),
+                 b.entityID => shared_edit_plan(b, params, name) }
+      if a.is_a?(Sketchup::ComponentInstance) && a.definition == b.definition &&
+         params["make_unique"] != true
+        raise "#{name}: both boards are instances of '#{a.definition.name}', so a " \
+              "cut into one is a cut into the other. Pass make_unique: true."
       end
 
       before_a = solid_stats(a)
@@ -2873,6 +2933,7 @@ module SU_MCP
       committed = false
       begin
         own = begin_operation(model, "MCP #{name}")
+        [a, b].each { |board| shared[board.entityID] = apply_shared_edit_plan(board, shared[board.entityID]) }
         cuts.each { |cut| apply_joint_cut(cut[0], cut[1], cut[2]) }
 
         after_a = solid_stats(a)
@@ -2912,6 +2973,7 @@ module SU_MCP
               summary = { id: board.entityID, role: role,
                           removed_cm3: (before[:volume_cm3] - after[:volume_cm3]).round(3),
                           manifold: after[:manifold], volume_cm3: after[:volume_cm3] }
+                        .merge(shared_edit_result(board, shared[board.entityID]))
               params["verbose"] == true ? summary.merge(before: before, after: after) : summary
             }
           }

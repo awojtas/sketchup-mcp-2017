@@ -438,7 +438,8 @@ def create_component(
                     definition called name (required). For repeated parts --
                     legs, slats, shelves -- make one, then array_copy it: the
                     copies share the definition, so a cut, chamfer or joint
-                    made on one is made on all of them. set_material colours
+                    made on one is made on all of them -- pass all_instances
+                    to mean that, or make_unique to cut one. set_material colours
                     one instance only. Refused if the name is already a
                     definition's.
 
@@ -615,6 +616,8 @@ def create_finger_joint(
     fingers: int = 5,
     across: Optional[str] = None,
     verbose: bool = False,
+    all_instances: bool = False,
+    make_unique: bool = False,
 ) -> str:
     """Cut a finger (box) joint between two boards.
 
@@ -631,6 +634,8 @@ def create_finger_joint(
                     Defaults to the wider of the two axes the boards do not
                     meet along, which is the board's width in normal use.
         verbose:    also return each board's full stats before and after.
+        all_instances, make_unique: for a board that is one instance of a
+                    shared component -- see cut_pocket.
 
     Works without SketchUp Pro: every cut is a profile pushed into a face.
 
@@ -646,6 +651,7 @@ def create_finger_joint(
         args["across"] = across
     if verbose:
         args["verbose"] = True
+    _shared_edit_args(args, all_instances, make_unique)
     return _call(ctx, "create_finger_joint", args)
 
 
@@ -658,6 +664,8 @@ def create_mortise_tenon(
     height: Optional[float] = None,
     across: Optional[str] = None,
     verbose: bool = False,
+    all_instances: bool = False,
+    make_unique: bool = False,
 ) -> str:
     """Cut a mortise and tenon joint between two boards.
 
@@ -675,6 +683,8 @@ def create_mortise_tenon(
                     the joint's extent, the usual rule of thumb.
         across:     "x", "y" or "z" -- which axis `width` is measured along.
         verbose:    also return each board's full stats before and after.
+        all_instances, make_unique: for a board that is one instance of a
+                    shared component -- see cut_pocket.
 
     Roles are bound to the ids you give, not to where the boards sit: the
     socket goes into mortise_id whichever side of the joint it is on.
@@ -693,6 +703,7 @@ def create_mortise_tenon(
         args["across"] = across
     if verbose:
         args["verbose"] = True
+    _shared_edit_args(args, all_instances, make_unique)
     return _call(ctx, "create_mortise_tenon", args)
 
 
@@ -705,6 +716,8 @@ def create_dovetail(
     angle: float = 10.0,
     across: Optional[str] = None,
     verbose: bool = False,
+    all_instances: bool = False,
+    make_unique: bool = False,
 ) -> str:
     """Cut a through dovetail joint between two boards.
 
@@ -723,6 +736,8 @@ def create_dovetail(
                   softwood is usually a little steeper.
         across:   "x", "y" or "z" -- the axis the tails are spaced along.
         verbose:  also return each board's full stats before and after.
+        all_instances, make_unique: for a board that is one instance of a
+                  shared component -- see cut_pocket.
 
     The taper lies in the plane of the boards' faces, so each cut is still
     a flat profile pushed through the thickness -- no SketchUp Pro needed.
@@ -737,6 +752,7 @@ def create_dovetail(
         args["across"] = across
     if verbose:
         args["verbose"] = True
+    _shared_edit_args(args, all_instances, make_unique)
     return _call(ctx, "create_dovetail", args)
 
 @mcp.tool()
@@ -1295,7 +1311,8 @@ def transaction(ctx: Context, action: str, name: str = "MCP transaction",
 
 
 @mcp.tool()
-def cut_pocket(ctx: Context, id: int, points: List[List[float]], depth: float) -> str:
+def cut_pocket(ctx: Context, id: int, points: List[List[float]], depth: float,
+               all_instances: bool = False, make_unique: bool = False) -> str:
     """Cut a pocket into a solid by drawing a profile on a face and pushing inward.
 
     This is the way to remove material WITHOUT SketchUp Pro. Solid operations
@@ -1312,6 +1329,15 @@ def cut_pocket(ctx: Context, id: int, points: List[List[float]], depth: float) -
                 and lie on one face of the solid. Order around the outline.
         depth:  how far to cut in, in centimetres. Always positive -- the
                 inward direction is worked out from the geometry.
+        all_instances: the solid is one instance of a component and every
+                instance should be cut. The result then lists them in
+                instances_affected and instance_ids.
+        make_unique: give this instance its own definition first, so only it
+                is cut. The result names the new definition in made_unique.
+
+    A component's instances share one definition, so cutting one cuts them
+    all. That is refused unless all_instances or make_unique says which was
+    meant. A copied group is always made unique, as SketchUp does by hand.
 
     Unlike solid_op the solid keeps its entityID. Returns how much material was
     removed, and fails loudly if the cut removed nothing or left the solid
@@ -1320,12 +1346,22 @@ def cut_pocket(ctx: Context, id: int, points: List[List[float]], depth: float) -
     For cuts that genuinely need boolean geometry -- an arbitrary solid as the
     cutter, angled or curved intersections -- use solid_op, which needs Pro.
     """
-    return _call(ctx, "cut_pocket", {"id": id, "points": points, "depth": depth})
+    args = {"id": id, "points": points, "depth": depth}
+    _shared_edit_args(args, all_instances, make_unique)
+    return _call(ctx, "cut_pocket", args)
+
+
+def _shared_edit_args(args: dict, all_instances: bool, make_unique: bool) -> None:
+    if all_instances:
+        args["all_instances"] = True
+    if make_unique:
+        args["make_unique"] = True
 
 
 @mcp.tool()
 def chamfer_edges(ctx: Context, id: int, edges: List[List[List[float]]],
-                  distance: float) -> str:
+                  distance: float, all_instances: bool = False,
+                  make_unique: bool = False) -> str:
     """Bevel edges of a solid, the same distance back along each face.
 
     Args:
@@ -1336,22 +1372,24 @@ def chamfer_edges(ctx: Context, id: int, edges: List[List[List[float]]],
                   so a corner between them mitres cleanly: pass all four top
                   edges of a board together to bevel round it.
         distance: how far the bevel runs along each face, in centimetres.
+        all_instances, make_unique: for one instance of a shared component --
+                  see cut_pocket.
 
     Draws the profile on the face at the end of the edge and runs Follow Me
     along it, as you would by hand. Only straight edges of box-like parts --
     each edge ending at a face square to it. Anything else, an inside corner,
     or a bevel wider than a face is refused. A result that is not a smaller
-    solid is rolled back. On a component instance it changes the definition,
-    so every instance of it.
+    solid is rolled back.
     """
-    return _call(ctx, "chamfer_edges",
-                 {"id": id, "edges": edges, "distance": distance},
-                 timeout=LONG_TIMEOUT)
+    args = {"id": id, "edges": edges, "distance": distance}
+    _shared_edit_args(args, all_instances, make_unique)
+    return _call(ctx, "chamfer_edges", args, timeout=LONG_TIMEOUT)
 
 
 @mcp.tool()
 def fillet_edges(ctx: Context, id: int, edges: List[List[List[float]]],
-                 radius: float, segments: int = 8) -> str:
+                 radius: float, segments: int = 8, all_instances: bool = False,
+                 make_unique: bool = False) -> str:
     """Round edges of a solid.
 
     Args:
@@ -1361,14 +1399,15 @@ def fillet_edges(ctx: Context, id: int, edges: List[List[List[float]]],
                   swept as one run, so the corner between them is rounded too.
         radius:   radius of the round, in centimetres.
         segments: straight segments in the quarter circle (2-48).
+        all_instances, make_unique: for one instance of a shared component --
+                  see cut_pocket.
 
     Same method and limits as chamfer_edges, and the two faces at each edge
     must meet at a right angle.
     """
-    return _call(ctx, "fillet_edges",
-                 {"id": id, "edges": edges, "radius": radius,
-                  "segments": segments},
-                 timeout=LONG_TIMEOUT)
+    args = {"id": id, "edges": edges, "radius": radius, "segments": segments}
+    _shared_edit_args(args, all_instances, make_unique)
+    return _call(ctx, "fillet_edges", args, timeout=LONG_TIMEOUT)
 
 
 @mcp.tool()

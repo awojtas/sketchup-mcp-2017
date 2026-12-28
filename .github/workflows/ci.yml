@@ -50,6 +50,9 @@ jobs:
       - name: Joinery tests
         run: ruby tests/test_joinery.rb
 
+      - name: Shared definition tests
+        run: ruby tests/test_shared_definitions.rb
+
       - name: Inspection tool tests
         run: ruby tests/test_inspection.rb
 
