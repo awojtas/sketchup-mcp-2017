@@ -994,6 +994,11 @@ def batch(ctx: Context, calls: List[Dict[str, Any]],
           stop_on_error: bool = True) -> str:
     """Run multiple tool calls as one undo-wrapped transaction.
 
+    SketchUp can't roll back one call on its own, so a call that fails after
+    changing the model (a cut, solid_op, eval_ruby) aborts the whole batch,
+    even with stop_on_error False. Inside a transaction it joins it, and such
+    a failure aborts the transaction.
+
     Args:
         calls: List of {"tool": "<name>", "args": {...}} objects.
         wrap_undo: Wrap the whole batch in start_operation/commit_operation.
@@ -1194,6 +1199,10 @@ def units_info(ctx: Context) -> str:
 def transaction(ctx: Context, action: str, name: str = "MCP transaction",
                 disable_ui: bool = True) -> str:
     """Explicit undo-transaction control.
+
+    Transactions don't nest, and can't run inside batch. Tools called while
+    one is open join it. One that fails after changing the model aborts the
+    transaction and says so, and a later commit is refused.
 
     Args:
         action: 'start', 'commit', or 'abort'.

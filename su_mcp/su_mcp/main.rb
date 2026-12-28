@@ -491,6 +491,7 @@ module SU_MCP
       # so logging the internal name made the log ungreppable by tool name.
       public_name = (tool_name == "boolean_operation") ? "solid_op" : tool_name
       info "tool: #{public_name}#{summarise_args(args)}"
+      aborted_before = @outer_aborted
 
       begin
         result = case tool_name
@@ -636,11 +637,15 @@ module SU_MCP
         end
       rescue StandardError => e
         error "Tool call error: #{e.class}: #{e.message}"
+        message = e.message
+        if @outer_aborted && !aborted_before && !message.include?(OUTER_ABORTED)
+          message = "#{message} That #{OUTER_ABORTED}, so everything since it started was undone."
+        end
         response = {
           jsonrpc: request["jsonrpc"] || "2.0",
           error: {
             code: ERR_RUBY_EXC,
-            message: e.message,
+            message: message,
             data: { success: false, backtrace: e.backtrace.first(5) }
           },
           id: request["id"]
@@ -1023,10 +1028,11 @@ module SU_MCP
         raise glue_refusal_message(source, violation, "this offset") if violation
       end
 
+      own = nil
       committed = false
       copies = []
       begin
-        model.start_operation("MCP array_copy", true)
+        own = begin_operation(model, "MCP array_copy")
 
         (1...count).each do |i|
           copy = if source.is_a?(Sketchup::ComponentInstance)
@@ -1066,7 +1072,7 @@ module SU_MCP
           after
         end
 
-        model.commit_operation
+        model.commit_operation if own
         committed = true
 
         {
@@ -1081,9 +1087,7 @@ module SU_MCP
           }
         }
       ensure
-        if !committed && model.respond_to?(:abort_operation)
-          model.abort_operation rescue nil
-        end
+        fail_creation(model, own, "array_copy", copies) unless committed
       end
     end
 
@@ -1118,10 +1122,11 @@ module SU_MCP
         end
       end
 
+      own = nil
       committed = false
       created = []
       begin
-        model.start_operation("MCP create_components", true)
+        own = begin_operation(model, "MCP create_components")
 
         items.each_with_index do |spec, i|
           begin
@@ -1143,7 +1148,7 @@ module SU_MCP
                 "so the dimensions are probably degenerate. Nothing was created."
         end
 
-        model.commit_operation
+        model.commit_operation if own
         committed = true
 
         {
@@ -1155,9 +1160,7 @@ module SU_MCP
           }
         }
       ensure
-        if !committed && model.respond_to?(:abort_operation)
-          model.abort_operation rescue nil
-        end
+        fail_creation(model, own, "create_components", created) unless committed
       end
     end
 
@@ -1181,27 +1184,21 @@ module SU_MCP
       reject_unknown_params!(params, COMPONENT_PARAMS, "create_component")
       check_component_spec!(params)
 
-      own_operation = !@outer_operation
+      own = nil
       committed = false
       group = nil
       begin
-        model.start_operation("MCP create_component", true) if own_operation
+        own = begin_operation(model, "MCP create_component")
         group = build_component(params)
         unless group.manifold?
           raise "the #{params['type']} did not come out as a solid, so the dimensions " \
                 "are probably degenerate. Nothing was created."
         end
-        model.commit_operation if own_operation
+        model.commit_operation if own
         committed = true
         { id: group.entityID, success: true, result: after_state(group) }
       ensure
-        unless committed
-          if !own_operation
-            discard_part(group)
-          elsif model.respond_to?(:abort_operation)
-            model.abort_operation rescue nil
-          end
-        end
+        fail_creation(model, own, "create_component", [group]) unless committed
       end
     end
 
@@ -1347,6 +1344,41 @@ module SU_MCP
       definition = part.is_a?(Sketchup::ComponentInstance) ? part.definition : nil
       part.erase!
       definition.entities.clear! if definition && definition.count_instances == 0
+    end
+
+    OUTER_ABORTED = "aborted the enclosing batch or transaction"
+
+    # SketchUp doesn't nest operations: starting one while batch or an open
+    # transaction holds theirs commits it, and their abort then undoes nothing.
+    # So inside one, a tool joins it. True when the tool opened its own.
+    def begin_operation(model, name)
+      return false if @outer_operation
+      model.start_operation(name, true)
+      true
+    end
+
+    # Rolls back a tool that failed after begin_operation (own is nil before
+    # it). A joined tool can't be rolled back on its own, so the whole outer
+    # operation goes rather than leave a half-cut part the caller might commit.
+    def fail_operation(model, own, tool)
+      if own
+        model.abort_operation rescue nil
+      elsif own == false
+        model.abort_operation rescue nil
+        @outer_operation = false
+        @outer_aborted = tool
+      end
+    end
+
+    # A tool that only adds parts can undo a joined failure by erasing them,
+    # leaving the outer operation open. build_component erases a part that
+    # raised half-built itself.
+    def fail_creation(model, own, tool, parts)
+      if own == false
+        parts.each { |part| discard_part(part) }
+      else
+        fail_operation(model, own, tool)
+      end
     end
 
     # Hides the edges between the facets of a curved surface so it renders
@@ -1810,6 +1842,7 @@ module SU_MCP
     # CSG (cutting with an arbitrary solid, angled or curved intersections)
     # still needs solid_op and therefore Pro.
     def cut_pocket(params)
+      own = nil
       committed = false
       model = Sketchup.active_model
       raise "No active model" unless model
@@ -1831,7 +1864,7 @@ module SU_MCP
       # Wrap the whole cut so a failed one is a no-op. Detecting a bad result
       # and then leaving it in the model -- telling the caller to run undo_last
       # -- makes the caller clean up after us.
-      model.start_operation("MCP cut_pocket", true)
+      own = begin_operation(model, "MCP cut_pocket")
 
       # Caller works in world-space centimetres, matching the bounds measure
       # reports; SketchUp geometry is inches in the group's OWN space. Those
@@ -1861,7 +1894,7 @@ module SU_MCP
               "lying on the face you meant. The model was left unchanged."
       end
 
-      model.commit_operation
+      model.commit_operation if own
       committed = true
 
       {
@@ -1878,9 +1911,7 @@ module SU_MCP
     ensure
       # Any raise above -- profile off the surface, cut removed nothing,
       # non-manifold result -- rolls back instead of leaving debris behind.
-      if !committed && model && model.respond_to?(:abort_operation)
-        model.abort_operation rescue nil
-      end
+      fail_operation(model, own, "cut_pocket") unless committed
     end
 
     # Solid (boolean) operations.
@@ -1921,12 +1952,6 @@ module SU_MCP
       before      = solid_stats(target)
       tool_before = solid_stats(tool)
 
-      # Solid ops consume both operands, and the checks below can reject the
-      # result after the fact. Without a wrapper that rejection leaves the
-      # model mangled -- the same defect cut_pocket had.
-      model.start_operation("MCP solid_op", true)
-      committed = false
-
       unless before[:manifold]
         raise "target ##{target.entityID} is not a manifold solid, so the result " \
               "would be undefined. Fix the geometry before a boolean operation."
@@ -1935,6 +1960,12 @@ module SU_MCP
         raise "tool ##{tool.entityID} is not a manifold solid, so the result " \
               "would be undefined. Fix the geometry before a boolean operation."
       end
+
+      # Solid ops consume both operands, and the checks below can reject the
+      # result after the fact. Without a wrapper that rejection leaves the
+      # model mangled -- the same defect cut_pocket had.
+      own = begin_operation(model, "MCP solid_op")
+      committed = false
 
       # Solid ops consume both operands. Copy the tool when the caller wants it
       # to survive, so "keep_tool" does not depend on operand order.
@@ -1996,7 +2027,7 @@ module SU_MCP
         end
       end
 
-      model.commit_operation
+      model.commit_operation if own
       committed = true
 
       {
@@ -2010,9 +2041,7 @@ module SU_MCP
         }
       }
     ensure
-      if !committed && model && model.respond_to?(:abort_operation)
-        model.abort_operation rescue nil
-      end
+      fail_operation(model, own, "solid_op") unless committed
     end
 
     # Solid operations are a SketchUp Pro feature. The methods existing is not
@@ -2160,7 +2189,7 @@ module SU_MCP
 
       after = nil
       committed = false
-      model.start_operation("MCP #{tool}", true)
+      own = begin_operation(model, "MCP #{tool}")
       begin
         chains.each do |chain|
           # Found afresh for each chain: an earlier sweep may have split edges.
@@ -2228,10 +2257,10 @@ module SU_MCP
                 "#{after[:volume_cm3]} cm3). The model was left unchanged."
         end
 
-        model.commit_operation
+        model.commit_operation if own
         committed = true
       ensure
-        (model.abort_operation rescue nil) unless committed
+        fail_operation(model, own, tool) unless committed
       end
 
       {
@@ -2504,9 +2533,10 @@ module SU_MCP
         acc * (overlap[:max][i] - overlap[:min][i])
       end
 
+      own = nil
       committed = false
       begin
-        model.start_operation("MCP #{name}", true)
+        own = begin_operation(model, "MCP #{name}")
         cuts.each { |cut| apply_joint_cut(cut[0], cut[1], cut[2]) }
 
         after_a = solid_stats(a)
@@ -2530,7 +2560,7 @@ module SU_MCP
                 "gap. The model was left unchanged."
         end
 
-        model.commit_operation
+        model.commit_operation if own
         committed = true
 
         {
@@ -2551,9 +2581,7 @@ module SU_MCP
           }
         }
       ensure
-        if !committed && model.respond_to?(:abort_operation)
-          model.abort_operation rescue nil
-        end
+        fail_operation(model, own, name) unless committed
       end
     end
 
@@ -2792,10 +2820,11 @@ module SU_MCP
            end
       right = up.cross(facing)
 
+      own = nil
       committed = false
       group = nil
       begin
-        model.start_operation("MCP create_text", true)
+        own = begin_operation(model, "MCP create_text")
         group = model.active_entities.add_group
         group.name = (params["name"] || "text #{text}").to_s
 
@@ -2854,7 +2883,7 @@ module SU_MCP
                 "expected. The model was left unchanged."
         end
 
-        model.commit_operation
+        model.commit_operation if own
         committed = true
 
         {
@@ -2875,9 +2904,7 @@ module SU_MCP
           }
         }
       ensure
-        if !committed && model.respond_to?(:abort_operation)
-          model.abort_operation rescue nil
-        end
+        fail_creation(model, own, "create_text", [group]) unless committed
       end
     end
     
@@ -2925,23 +2952,40 @@ module SU_MCP
             results << { index: i, success: false, error: e.message }
             raise if stop_on_error
           end
+          # The operation is gone, so later calls would land outside it.
+          raise results.last[:error] if @outer_aborted
         end
       end
 
-      if wrap_undo && model
-        model.start_operation(undo_name, true)
-        outer, @outer_operation = @outer_operation, true
-        begin
+      # Set aside an abort left by an earlier transaction, so that inside this
+      # batch @outer_aborted means one of its calls aborted the operation.
+      stale, @outer_aborted = @outer_aborted, nil
+      joined = @outer_operation
+      begin
+        if wrap_undo && model
+          # Inside a transaction this joins it, and a failure aborts it: there
+          # is no undoing only this batch's calls.
+          own = begin_operation(model, undo_name)
+          outer, @outer_operation = @outer_operation, :batch
+          committed = false
+          begin
+            runner.call
+            model.commit_operation if own
+            committed = true
+          rescue StandardError => e
+            return { success: false, error: e.message, result: { completed: results.size, results: results } }
+          ensure
+            unless @outer_aborted
+              @outer_operation = outer
+              fail_operation(model, own, "batch") unless committed
+            end
+          end
+        else
           runner.call
-          model.commit_operation
-        rescue StandardError => e
-          model.abort_operation rescue nil
-          return { success: false, error: e.message, result: { completed: results.size, results: results } }
-        ensure
-          @outer_operation = outer
         end
-      else
-        runner.call
+      ensure
+        # An abort of the transaction this batch joined is its to report.
+        @outer_aborted = stale unless @outer_aborted && joined
       end
 
       { success: true, result: { count: results.size, results: results } }
@@ -3512,7 +3556,9 @@ module SU_MCP
       there = nil
       there_rows = nil
       cleanup = nil
-      model.start_operation("MCP compare_skp", true)
+      # Inside batch or a transaction it joins theirs. Its cleanup removes
+      # what it loaded either way, so a failure needn't abort it.
+      own = begin_operation(model, "MCP compare_skp")
       begin
         loaded = model.definitions.load(path)
         raise "compare_skp: SketchUp could not read #{path}. A file saved by a SketchUp newer than 2017 must be saved back to 2017 format first." unless loaded
@@ -3540,7 +3586,7 @@ module SU_MCP
         begin
           cleanup = remove_loaded(model, kept_definitions, kept_materials, kept_layers)
         ensure
-          model.commit_operation
+          model.commit_operation if own
         end
       end
 
@@ -3590,16 +3636,35 @@ module SU_MCP
       model = Sketchup.active_model
       raise "No active model" unless model
       action = (params["action"] || "start").downcase
+      if @outer_operation == :batch
+        raise "transaction can't run inside a batch: the batch holds the " \
+              "operation and ends it itself."
+      end
       case action
       when "start", "begin"
+        # Starting one would commit the operation already open.
+        if @outer_operation
+          raise "A transaction is already open. Commit or abort it first; " \
+                "SketchUp doesn't nest operations."
+        end
         model.start_operation(params["name"] || "MCP transaction", params["disable_ui"] != false)
         @outer_operation = true
+        @outer_aborted = nil
         { success: true, result: { action: "started" } }
       when "commit", "end"
+        if @outer_aborted
+          tool, @outer_aborted = @outer_aborted, nil
+          raise "Nothing to commit: #{tool} failed and aborted the transaction, " \
+                "so everything since it started was undone."
+        end
         @outer_operation = false
         model.commit_operation
         { success: true, result: { action: "committed" } }
       when "abort", "rollback", "cancel"
+        if @outer_aborted
+          tool, @outer_aborted = @outer_aborted, nil
+          return { success: true, result: { action: "aborted", note: "#{tool} had already aborted it" } }
+        end
         @outer_operation = false
         model.abort_operation
         { success: true, result: { action: "aborted" } }
@@ -3666,13 +3731,18 @@ module SU_MCP
 
         Timeout::timeout(timeout_s, Timeout::Error) do
           if wrap_undo && Sketchup.active_model
-            Sketchup.active_model.start_operation(undo_name, true)
+            model = Sketchup.active_model
+            own = nil
+            committed = false
             begin
+              own = begin_operation(model, undo_name)
               runner.call
-              Sketchup.active_model.commit_operation
-            rescue StandardError
-              Sketchup.active_model.abort_operation rescue nil
-              raise
+              model.commit_operation if own
+              committed = true
+            ensure
+              # Joined, it can't tell what the code changed, so the outer
+              # operation goes.
+              fail_operation(model, own, "eval_ruby") unless committed
             end
           else
             runner.call
