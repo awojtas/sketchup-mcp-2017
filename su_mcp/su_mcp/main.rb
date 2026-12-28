@@ -4773,12 +4773,16 @@ module SU_MCP
           previous_stdout = $stdout
           begin
             $stdout = captured
-            raw_result = eval_scope.module_eval(code, "(mcp eval_ruby)", 1)
+            Build.with_server(self) do
+              raw_result = eval_scope.module_eval(code, "(mcp eval_ruby)", 1)
+            end
           ensure
             $stdout = previous_stdout
           end
         end
 
+        aborted = nil
+        script_undone = nil
         Timeout::timeout(timeout_s, Timeout::Error) do
           if wrap_undo && Sketchup.active_model
             model = Sketchup.active_model
@@ -4786,13 +4790,36 @@ module SU_MCP
             committed = false
             begin
               own = begin_operation(model, undo_name)
-              runner.call
+              # Held open as an outer operation, so SU_MCP::Build calls in the
+              # script join it: a tool starting its own would commit this one,
+              # and the script would stop being one undo step.
+              if own
+                stale, @outer_aborted = @outer_aborted, nil
+                @outer_operation = :eval_ruby
+              end
+              begin
+                runner.call
+              ensure
+                aborted = @outer_aborted
+                if own
+                  @outer_operation = false
+                  @outer_aborted = stale
+                  script_undone = aborted
+                end
+              end
+              # Only reached when the script rescued the failure and carried on.
+              if aborted
+                script_undone = nil  # this message says so itself
+                raise "#{aborted} failed and aborted the script's operation, so what " \
+                      "the script did before it was undone; what it did after " \
+                      "rescuing that error is outside the operation."
+              end
               model.commit_operation if own
               committed = true
             ensure
               # Joined, it can't tell what the code changed, so the outer
-              # operation goes.
-              fail_operation(model, own, "eval_ruby") unless committed
+              # operation goes. A Build call that failed has already ended it.
+              fail_operation(model, own, "eval_ruby") unless committed || aborted
             end
           else
             runner.call
@@ -4839,8 +4866,179 @@ module SU_MCP
         # extension's own frames.
         user_frames = (e.backtrace || []).select { |f| f.include?("(mcp eval_ruby)") }
         location = user_frames.first ? " at #{user_frames.first.sub('(mcp eval_ruby):', 'line ')}" : ""
+        # Joined, handle_tool_call says the outer operation went.
+        undone = script_undone ? " That undid everything the script had done." : ""
 
-        raise "#{e.class}: #{e.message}#{location}"
+        raise "#{e.class}: #{e.message}#{location}#{undone}"
+      end
+    end
+  end
+
+  def self.server; @server; end
+
+  # The tools' geometry code, callable from a build script loaded with
+  # eval_ruby. A script re-implementing boxes, bores and joints re-implemented
+  # their traps too -- push/pull direction among them -- and had no joinery at
+  # all. Each method wraps the tool of the same purpose, so its checks,
+  # refusals and rollback are exactly the tool's.
+  #
+  # Lengths are world centimetres, or millimetres with units: "mm". Parts are
+  # entities or entity IDs; each method returns the entities it made or cut.
+  # A failure raises with the tool's message.
+  #
+  # Inside eval_ruby the calls join its operation, so a script stays one undo
+  # step, and a failed call undoes the whole script rather than leaving it
+  # half built.
+  #
+  #   b = SU_MCP::Build
+  #   rail = b.part("Rail", [0, 0, 40], [60, 4, 8], material: "oak")
+  #   leg  = b.part("Leg", [0, 0, 0], [4, 4, 48])
+  #   b.bore(rail, [30, 2, 48], [0, 0, 1], 0.8, 3)
+  #   b.mortise_tenon(leg, rail)
+  module Build
+    UNITS = { "cm" => 1.0, "mm" => 0.1 }
+
+    class << self
+      # The server whose operation the calls join: the one running the script,
+      # or the extension's own from the Ruby Console.
+      def server
+        @server || SU_MCP.server
+      end
+
+      def with_server(server)
+        previous, @server = @server, server
+        yield
+      ensure
+        @server = previous
+      end
+
+      # A box, or a cylinder, sphere or cone with type:, whose bounding box
+      # starts at position. component: true makes it a shared definition named
+      # name, for instance to place again.
+      def part(name, position, size, type: "cube", material: nil, component: nil, units: "cm")
+        s = scale(units)
+        part = entity(call(:create_component,
+                           "type" => type, "name" => name, "component" => component,
+                           "position" => lengths(position, s), "dimensions" => lengths(size, s))[:id])
+        call(:set_material, "id" => part.entityID, "material" => material) if material
+        part
+      end
+
+      # A round hole bored into the face of part that centre lies on, normal
+      # being that face's normal. Its direction doesn't matter: the cut always
+      # goes into the solid.
+      def bore(part, centre, normal, diameter, depth, units: "cm", all_instances: nil, make_unique: nil)
+        s = scale(units)
+        unless centre.is_a?(Array) && centre.length == 3 && centre.all? { |v| v.is_a?(Numeric) }
+          raise ArgumentError, "centre must be [x, y, z], got #{centre.inspect}"
+        end
+        unless diameter.is_a?(Numeric) && diameter > 0
+          raise ArgumentError, "diameter must be greater than 0, got #{diameter.inspect}"
+        end
+        c = lengths(centre, s)
+        r = diameter * s / 2.0
+        u, v = plane_axes(normal)
+        points = (0...Server::ROUND_SEGMENTS).map do |i|
+          a = 2 * Math::PI * i / Server::ROUND_SEGMENTS
+          (0..2).map { |k| c[k] + r * (Math.cos(a) * u[k] + Math.sin(a) * v[k]) }
+        end
+        cut(part, points, length(depth, s), all_instances, make_unique)
+      end
+
+      # A flat profile on a face of part, pushed into it.
+      def pocket(part, points, depth, units: "cm", all_instances: nil, make_unique: nil)
+        s = scale(units)
+        points = points.map { |p| lengths(p, s) } if points.is_a?(Array)
+        cut(part, points, length(depth, s), all_instances, make_unique)
+      end
+
+      def mortise_tenon(mortise, tenon, width: nil, height: nil, across: nil, units: "cm",
+                        all_instances: nil, make_unique: nil)
+        s = scale(units)
+        joint(:create_mortise_tenon, "mortise_id" => id_of(mortise), "tenon_id" => id_of(tenon),
+              "width" => length(width, s), "height" => length(height, s), "across" => across,
+              "all_instances" => all_instances, "make_unique" => make_unique)
+      end
+
+      def dovetail(tail, pin, tails: nil, angle: nil, across: nil, all_instances: nil, make_unique: nil)
+        joint(:create_dovetail, "tail_id" => id_of(tail), "pin_id" => id_of(pin),
+              "tails" => tails, "angle" => angle, "across" => across,
+              "all_instances" => all_instances, "make_unique" => make_unique)
+      end
+
+      def finger_joint(board1, board2, fingers: nil, across: nil, all_instances: nil, make_unique: nil)
+        joint(:create_finger_joint, "board1_id" => id_of(board1), "board2_id" => id_of(board2),
+              "fingers" => fingers, "across" => across,
+              "all_instances" => all_instances, "make_unique" => make_unique)
+      end
+
+      # Another instance of a component definition, given as the definition
+      # or its name. rotation is degrees about x, y and z; mirror an axis.
+      def instance(definition, position, rotation: nil, mirror: nil, name: nil, units: "cm")
+        key = definition.respond_to?(:guid) ? definition.guid : definition
+        entity(call(:place_instance,
+                    "definition" => key, "position" => lengths(position, scale(units)),
+                    "rotation" => rotation, "mirror" => mirror, "name" => name)[:id])
+      end
+
+      private
+
+      def call(tool, params)
+        result = server.send(tool, params.reject { |_k, v| v.nil? })
+        raise(result[:error] || "#{tool} failed") unless result[:success]
+        result
+      end
+
+      def cut(part, points, depth, all_instances, make_unique)
+        entity(call(:cut_pocket, "id" => id_of(part), "points" => points, "depth" => depth,
+                    "all_instances" => all_instances, "make_unique" => make_unique)[:result][:id])
+      end
+
+      def joint(tool, params)
+        result = call(tool, params)
+        result[:result][:boards].map { |board| entity(board[:id]) }
+      end
+
+      def entity(id)
+        Sketchup.active_model.find_entity_by_id(id)
+      end
+
+      def id_of(part)
+        part.respond_to?(:entityID) ? part.entityID : part
+      end
+
+      def scale(units)
+        UNITS.fetch(units.to_s.downcase) do
+          raise ArgumentError, "units must be \"cm\" or \"mm\", got #{units.inspect}"
+        end
+      end
+
+      # Left as they are when not numbers, so the tool's own check reports them.
+      def length(value, s)
+        value.is_a?(Numeric) ? value * s : value
+      end
+
+      def lengths(values, s)
+        values.is_a?(Array) ? values.map { |v| length(v, s) } : values
+      end
+
+      # Two unit axes spanning the plane square to normal.
+      def plane_axes(normal)
+        n = normal.to_a.map(&:to_f)
+        len = Math.sqrt(n.inject(0.0) { |sum, v| sum + v * v })
+        unless n.length == 3 && len > 0
+          raise ArgumentError, "normal must be a non-zero [x, y, z], got #{normal.inspect}"
+        end
+        n = n.map { |v| v / len }
+        helper = n[2].abs < 0.9 ? [0.0, 0.0, 1.0] : [1.0, 0.0, 0.0]
+        u = cross(n, helper)
+        ulen = Math.sqrt(u.inject(0.0) { |sum, v| sum + v * v })
+        u = u.map { |v| v / ulen }
+        [u, cross(n, u)]
+      end
+
+      def cross(a, b)
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
       end
     end
   end

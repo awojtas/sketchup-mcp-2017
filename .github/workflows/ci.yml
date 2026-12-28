@@ -47,6 +47,9 @@ jobs:
       - name: Operation nesting tests
         run: ruby tests/test_operations.rb
 
+      - name: Build script API tests
+        run: ruby tests/test_build_api.rb
+
       - name: Export tests
         run: ruby tests/test_export.rb
 
