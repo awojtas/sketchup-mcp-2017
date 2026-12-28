@@ -1094,16 +1094,11 @@ module SU_MCP
 
       items.each_with_index do |spec, i|
         raise "items[#{i}] must be an object, got #{spec.class}" unless spec.is_a?(Hash)
-        reject_unknown_params!(spec, %w[type position dimensions units], "create_components items[#{i}]")
-
-        dims = spec["dimensions"] || [1, 1, 1]
-        unless dims.is_a?(Array) && dims.length == 3 && dims.all? { |v| v.to_f > 0 }
-          raise "items[#{i}]: dimensions must be three lengths greater than 0, " \
-                "got #{dims.inspect}"
-        end
-        pos = spec["position"] || [0, 0, 0]
-        unless pos.is_a?(Array) && pos.length == 3
-          raise "items[#{i}]: position must be [x, y, z], got #{pos.inspect}"
+        reject_unknown_params!(spec, COMPONENT_PARAMS, "create_components items[#{i}]")
+        begin
+          check_component_spec!(spec)
+        rescue ArgumentError => e
+          raise "items[#{i}]: #{e.message}"
         end
       end
 
@@ -1114,20 +1109,16 @@ module SU_MCP
 
         items.each_with_index do |spec, i|
           begin
-            result = create_component(spec)
+            created << build_component(spec)
           rescue StandardError => e
-            raise "items[#{i}] (#{spec['type'] || 'cube'}) failed: #{e.message}. " \
+            raise "items[#{i}] (#{spec['type']}) failed: #{e.message}. " \
                   "Nothing was created."
           end
-          id = result[:id]
-          raise "items[#{i}] produced no component. Nothing was created." unless id
-          created << id
         end
 
-        stats = created.map do |id|
-          entity = model.find_entity_by_id(id)
-          raise "a component vanished after creation. Nothing was created." unless entity && entity.valid?
-          solid_stats(entity)
+        stats = created.map do |group|
+          raise "a component vanished after creation. Nothing was created." unless group.valid?
+          solid_stats(group)
         end
 
         bad = stats.each_with_index.select { |s, _i| !s[:manifold] }
@@ -1143,7 +1134,7 @@ module SU_MCP
           success: true,
           result: {
             count: created.length,
-            ids: created,
+            ids: created.map(&:entityID),
             components: stats
           }
         }
@@ -1154,18 +1145,94 @@ module SU_MCP
       end
     end
 
+    COMPONENT_TYPES = %w[cube cylinder sphere cone]
+    COMPONENT_PARAMS = %w[type position dimensions units name]
+
+    # Round parts are inscribed polygons of this many sides, so they come out
+    # a little under true volume: about 1.1% for a cylinder or cone.
+    ROUND_SEGMENTS = 24
+
+    # One undo step: add_group, add_face and pushpull each land in the undo
+    # stack on their own, so undoing a cube used to leave a flat face behind.
+    #
+    # Inside batch or an open transaction it joins their operation instead.
+    # SketchUp doesn't nest them: starting one commits theirs, and their abort
+    # then undoes nothing.
     def create_component(params)
-      log "Creating component with params: #{params.inspect}"
       model = Sketchup.active_model
-      log "Got active model: #{model.inspect}"
-      entities = model.active_entities
-      log "Got active entities: #{entities.inspect}"
-      
+      raise "No active model" unless model
+
+      reject_unknown_params!(params, COMPONENT_PARAMS, "create_component")
+      check_component_spec!(params)
+
+      own_operation = !@outer_operation
+      committed = false
+      group = nil
+      begin
+        model.start_operation("MCP create_component", true) if own_operation
+        group = build_component(params)
+        unless group.manifold?
+          raise "the #{params['type']} did not come out as a solid, so the dimensions " \
+                "are probably degenerate. Nothing was created."
+        end
+        model.commit_operation if own_operation
+        committed = true
+        { id: group.entityID, success: true }
+      ensure
+        unless committed
+          if !own_operation
+            group.erase! if group && group.valid?
+          elsif model.respond_to?(:abort_operation)
+            model.abort_operation rescue nil
+          end
+        end
+      end
+    end
+
+    # Refuses a spec before anything is drawn. These went through unchecked:
+    # [10, -5, 0] left a flat face, and a cylinder asked for at 10 x 6 came out
+    # 10 x 10 because only dimensions[0] was read.
+    def check_component_spec!(spec)
+      type = spec["type"]
+      unless COMPONENT_TYPES.include?(type)
+        raise ArgumentError, "type must be one of #{COMPONENT_TYPES.join(', ')}, got #{type.inspect}"
+      end
+
+      dims = spec["dimensions"] || [1, 1, 1]
+      unless dims.is_a?(Array) && dims.length == 3 &&
+             dims.all? { |v| v.is_a?(Numeric) && v.to_f.finite? && v > 0 }
+        raise ArgumentError, "dimensions must be three lengths greater than 0, got #{dims.inspect}"
+      end
+
+      pos = spec["position"] || [0, 0, 0]
+      unless pos.is_a?(Array) && pos.length == 3 && pos.all? { |v| v.is_a?(Numeric) && v.to_f.finite? }
+        raise ArgumentError, "position must be [x, y, z], got #{pos.inspect}"
+      end
+
+      units = spec["units"]
+      unless units.nil? || %w[cm in].include?(units.to_s.downcase)
+        raise ArgumentError, "units must be \"cm\" or \"in\", got #{units.inspect}"
+      end
+
+      name = spec["name"]
+      unless name.nil? || name.is_a?(String)
+        raise ArgumentError, "name must be a string, got #{name.inspect}"
+      end
+
+      round = { "cylinder" => 2, "cone" => 2, "sphere" => 3 }[type]
+      if round && dims.first(round).map(&:to_f).uniq.length > 1
+        raise ArgumentError, "a #{type}'s first #{round} dimensions are its diameter and must be " \
+                             "equal, got #{dims.inspect}. Ovals aren't supported."
+      end
+    end
+
+    # Draws one checked spec and returns its group. Opens no operation of its
+    # own, so create_components can build a run of these as one undo step.
+    def build_component(params)
       # Lengths at the tool boundary are centimetres; SketchUp geometry is
       # inches. This was passing values through raw, so asking for a 10cm cube
       # produced a 25.4cm one -- no error, and dimensionally plausible enough to
       # go unnoticed. Pass units: "in" to supply SketchUp internal units.
-      reject_unknown_params!(params, %w[type position dimensions units], "create_component")
       scale = (params["units"].to_s.downcase == "in") ? 1.0 : (1.0 / 2.54)
       pos  = (params["position"]   || [0, 0, 0]).map { |v| v.to_f * scale }
       dims = (params["dimensions"] || [1, 1, 1]).map { |v| v.to_f * scale }
@@ -1175,204 +1242,81 @@ module SU_MCP
       # instead, the origin stayed at 0,0,0 and transform_component's absolute
       # "position" missed by however far away the part was created.
       placement = Geom::Transformation.translation(Geom::Vector3d.new(pos[0], pos[1], pos[2]))
-      
+      log "Creating #{params['type']} at #{pos.inspect} with dimensions #{dims.inspect}"
+
+      group = Sketchup.active_model.active_entities.add_group
+      entities = group.entities
+      radius = dims[0] / 2.0
+      up = Geom::Vector3d.new(0, 0, 1)
+
       case params["type"]
       when "cube"
-        log "Creating cube at position #{pos.inspect} with dimensions #{dims.inspect}"
-        pos = [0.0, 0.0, 0.0]
-        
-        begin
-          group = entities.add_group
-          log "Created group: #{group.inspect}"
-          
-          face = group.entities.add_face(
-            [pos[0], pos[1], pos[2]],
-            [pos[0] + dims[0], pos[1], pos[2]],
-            [pos[0] + dims[0], pos[1] + dims[1], pos[2]],
-            [pos[0], pos[1] + dims[1], pos[2]]
-          )
-          log "Created face: #{face.inspect}"
-          
-          extrude_up(face, dims[2])
-          log "Pushed/pulled face by #{dims[2]}"
-          
-          group.transformation = placement
-
-          result = { 
-            id: group.entityID,
-            success: true
-          }
-          log "Returning result: #{result.inspect}"
-          result
-        rescue StandardError => e
-          log "Error in create_component: #{e.message}"
-          log e.backtrace.join("\n")
-          raise
-        end
+        face = entities.add_face([0, 0, 0], [dims[0], 0, 0], [dims[0], dims[1], 0], [0, dims[1], 0])
+        extrude_up(face, dims[2])
       when "cylinder"
-        log "Creating cylinder at position #{pos.inspect} with dimensions #{dims.inspect}"
-        pos = [0.0, 0.0, 0.0]
-        
-        begin
-          # Create a group to contain the cylinder
-          group = entities.add_group
-          
-          # Extract dimensions
-          radius = dims[0] / 2.0
-          height = dims[2]
-          
-          # Create a circle at the base
-          center = [pos[0] + radius, pos[1] + radius, pos[2]]
-          
-          # Create points for a circle
-          num_segments = 24  # Number of segments for the circle
-          circle_points = []
-          
-          num_segments.times do |i|
-            angle = Math::PI * 2 * i / num_segments
-            x = center[0] + radius * Math.cos(angle)
-            y = center[1] + radius * Math.sin(angle)
-            z = center[2]
-            circle_points << [x, y, z]
-          end
-          
-          # Create the circular face
-          face = group.entities.add_face(circle_points)
-          
-          # Extrude the face to create the cylinder
-          extrude_up(face, height)
-          
-          group.transformation = placement
-
-          result = { 
-            id: group.entityID,
-            success: true
-          }
-          log "Created cylinder, returning result: #{result.inspect}"
-          result
-        rescue StandardError => e
-          log "Error creating cylinder: #{e.message}"
-          log e.backtrace.join("\n")
-          raise
+        # add_circle rather than loose points, so SketchUp knows the rim is an arc.
+        circle = entities.add_circle([radius, radius, 0], up, radius, ROUND_SEGMENTS)
+        extrude_up(entities.add_face(circle), dims[2])
+      when "cone"
+        circle = entities.add_circle([radius, radius, 0], up, radius, ROUND_SEGMENTS)
+        base = entities.add_face(circle)
+        base.reverse! if base.normal.z > 0
+        rim = circle.map { |edge| edge.start.position }
+        apex = [radius, radius, dims[2]]
+        rim.each_with_index do |point, i|
+          side = entities.add_face(point, rim[(i + 1) % rim.length], apex)
+          side.reverse! if side.normal.z < 0
         end
       when "sphere"
-        log "Creating sphere at position #{pos.inspect} with dimensions #{dims.inspect}"
-        pos = [0.0, 0.0, 0.0]
-        
-        begin
-          # Create a group to contain the sphere
-          group = entities.add_group
-          
-          # Extract dimensions
-          radius = dims[0] / 2.0
-          center = [pos[0] + radius, pos[1] + radius, pos[2] + radius]
-          
-          # Use SketchUp's built-in sphere method if available
-          if Sketchup::Tools.respond_to?(:create_sphere)
-            Sketchup::Tools.create_sphere(center, radius, 24, group.entities)
-          else
-            # Fallback implementation using polygons
-            # Create a UV sphere with latitude and longitude segments
-            segments = 16
-            
-            # Create points for the sphere
-            points = []
-            for lat_i in 0..segments
-              lat = Math::PI * lat_i / segments
-              for lon_i in 0..segments
-                lon = 2 * Math::PI * lon_i / segments
-                x = center[0] + radius * Math.sin(lat) * Math.cos(lon)
-                y = center[1] + radius * Math.sin(lat) * Math.sin(lon)
-                z = center[2] + radius * Math.cos(lat)
-                points << [x, y, z]
-              end
-            end
-            
-            # Create faces for the sphere (simplified approach)
-            for lat_i in 0...segments
-              for lon_i in 0...segments
-                i1 = lat_i * (segments + 1) + lon_i
-                i2 = i1 + 1
-                i3 = i1 + segments + 1
-                i4 = i3 + 1
-                
-                # Create a quad face
-                begin
-                  group.entities.add_face(points[i1], points[i2], points[i4], points[i3])
-                rescue StandardError => e
-                  # Skip faces that can't be created (may happen at poles)
-                  log "Skipping face: #{e.message}"
-                end
-              end
-            end
+        # Triangles at the poles. These used to be quads with two corners on
+        # the pole, which add_face refuses, so the sphere was left open there.
+        lat_steps = ROUND_SEGMENTS / 2
+        centre = [radius, radius, radius]
+        rings = (1...lat_steps).map do |i|
+          lat = Math::PI * i / lat_steps
+          (0...ROUND_SEGMENTS).map do |j|
+            lon = 2 * Math::PI * j / ROUND_SEGMENTS
+            [centre[0] + radius * Math.sin(lat) * Math.cos(lon),
+             centre[1] + radius * Math.sin(lat) * Math.sin(lon),
+             centre[2] + radius * Math.cos(lat)]
           end
-          
-          group.transformation = placement
-
-          result = { 
-            id: group.entityID,
-            success: true
-          }
-          log "Created sphere, returning result: #{result.inspect}"
-          result
-        rescue StandardError => e
-          log "Error creating sphere: #{e.message}"
-          log e.backtrace.join("\n")
-          raise
         end
-      when "cone"
-        log "Creating cone at position #{pos.inspect} with dimensions #{dims.inspect}"
-        pos = [0.0, 0.0, 0.0]
-        
-        begin
-          # Create a group to contain the cone
-          group = entities.add_group
-          
-          # Extract dimensions
-          radius = dims[0] / 2.0
-          height = dims[2]
-          
-          # Create a circle at the base
-          center = [pos[0] + radius, pos[1] + radius, pos[2]]
-          apex = [center[0], center[1], center[2] + height]
-          
-          # Create points for a circle
-          num_segments = 24  # Number of segments for the circle
-          circle_points = []
-          
-          num_segments.times do |i|
-            angle = Math::PI * 2 * i / num_segments
-            x = center[0] + radius * Math.cos(angle)
-            y = center[1] + radius * Math.sin(angle)
-            z = center[2]
-            circle_points << [x, y, z]
-          end
-          
-          # Create the circular face for the base
-          base = group.entities.add_face(circle_points)
-          
-          # Create the cone sides
-          (0...num_segments).each do |i|
-            j = (i + 1) % num_segments
-            # Create a triangular face from two adjacent points on the circle to the apex
-            group.entities.add_face(circle_points[i], circle_points[j], apex)
-          end
-          
-          group.transformation = placement
+        top    = [centre[0], centre[1], centre[2] + radius]
+        bottom = [centre[0], centre[1], centre[2] - radius]
 
-          result = { 
-            id: group.entityID,
-            success: true
-          }
-          log "Created cone, returning result: #{result.inspect}"
-          result
-        rescue StandardError => e
-          log "Error creating cone: #{e.message}"
-          log e.backtrace.join("\n")
-          raise
+        loops = []
+        ROUND_SEGMENTS.times do |j|
+          k = (j + 1) % ROUND_SEGMENTS
+          loops << [top, rings.first[j], rings.first[k]]
+          loops << [bottom, rings.last[k], rings.last[j]]
+          rings.each_cons(2) { |a, b| loops << [a[j], a[k], b[k], b[j]] }
         end
-      else
-        raise "Unknown component type: #{params["type"]}"
+        loops.each do |points|
+          face = entities.add_face(points)
+          out = points[1].zip(centre).map { |a, b| a - b }
+          face.reverse! if face.normal % Geom::Vector3d.new(out[0], out[1], out[2]) < 0
+        end
+      end
+
+      soften_facets(entities) unless params["type"] == "cube"
+      group.name = params["name"] if params["name"]
+      group.transformation = placement
+      group
+    rescue StandardError => e
+      log "Error creating #{params['type']}: #{e.message}"
+      group.erase! if group && group.valid?
+      raise
+    end
+
+    # Hides the edges between the facets of a curved surface so it renders
+    # smooth, as SketchUp's own Soften Edges would. Facets meet at well under
+    # 45 degrees; a rim meets its cap at 90 or more and stays hard.
+    def soften_facets(entities)
+      entities.grep(Sketchup::Edge).each do |edge|
+        faces = edge.faces
+        next unless faces.length == 2 && faces[0].normal.angle_between(faces[1].normal) < Math::PI / 4
+        edge.soft = true
+        edge.smooth = true
       end
     end
 
@@ -2971,12 +2915,15 @@ module SU_MCP
 
       if wrap_undo && model
         model.start_operation(undo_name, true)
+        outer, @outer_operation = @outer_operation, true
         begin
           runner.call
           model.commit_operation
         rescue StandardError => e
           model.abort_operation rescue nil
           return { success: false, error: e.message, result: { completed: results.size, results: results } }
+        ensure
+          @outer_operation = outer
         end
       else
         runner.call
@@ -3249,11 +3196,14 @@ module SU_MCP
       case action
       when "start", "begin"
         model.start_operation(params["name"] || "MCP transaction", params["disable_ui"] != false)
+        @outer_operation = true
         { success: true, result: { action: "started" } }
       when "commit", "end"
+        @outer_operation = false
         model.commit_operation
         { success: true, result: { action: "committed" } }
       when "abort", "rollback", "cancel"
+        @outer_operation = false
         model.abort_operation
         { success: true, result: { action: "aborted" } }
       else

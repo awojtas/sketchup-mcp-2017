@@ -38,6 +38,9 @@ jobs:
       - name: Part placement tests
         run: ruby tests/test_placement.rb
 
+      - name: Primitive tests
+        run: ruby tests/test_create_component.rb
+
       - name: Export tests
         run: ruby tests/test_export.rb
 
