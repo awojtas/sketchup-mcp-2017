@@ -65,6 +65,14 @@ It arrived in a later SketchUp. On 2017 the only way to drop a definition is `pu
 
 Wrapping the call in `rescue nil` hides the failure and leaves the definitions in place, which is how they end up accumulating unnoticed.
 
+### `DefinitionList#load` refuses the open model's own file
+
+```
+You cannot insert a component or model into itself.
+```
+
+Straight after `model.save(path)`, `definitions.load(path)` raises this. Load a copy of the file instead; `compare_skp` does.
+
 ### `pushpull` follows the face normal, so cutting in is always negative
 
 To remove material you pass a **negative** distance regardless of which way the face points. On a downward-facing face a positive distance extrudes a boss *outward* instead of boring a hole. It succeeds, renders convincingly, and only shows up as a bounds check that comes back taller than the part should be.

@@ -3815,11 +3815,22 @@ module SU_MCP
       there = nil
       there_rows = nil
       cleanup = nil
+      # SketchUp won't load the open model's own file into itself, which is
+      # just what's wanted straight after model.save, so load a copy. Same
+      # basename, so the definition is named as the file would make it.
+      # identical? rather than a string compare: case, 8.3 names, links.
+      copy_dir = nil
+      source = path
+      if !model.path.to_s.empty? && File.identical?(path, model.path)
+        copy_dir = Dir.mktmpdir("sketchup_mcp_compare")
+        source = File.join(copy_dir, File.basename(path))
+      end
       # Inside batch or a transaction it joins theirs. Its cleanup removes
       # what it loaded either way, so a failure needn't abort it.
       own = begin_operation(model, "MCP compare_skp")
       begin
-        loaded = model.definitions.load(path)
+        FileUtils.cp(path, source) if copy_dir
+        loaded = model.definitions.load(source)
         raise "compare_skp: SketchUp could not read #{path}. A file saved by a SketchUp newer than 2017 must be saved back to 2017 format first." unless loaded
         # load hands back a definition already in the model rather than reading
         # the file again, and that one may no longer match what is on disk.
@@ -3845,7 +3856,11 @@ module SU_MCP
         begin
           cleanup = remove_loaded(model, kept_definitions, kept_materials, kept_layers)
         ensure
-          model.commit_operation if own
+          begin
+            model.commit_operation if own
+          ensure
+            FileUtils.rm_rf(copy_dir) if copy_dir
+          end
         end
       end
 
