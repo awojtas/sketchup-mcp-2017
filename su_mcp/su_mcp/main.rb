@@ -3490,24 +3490,26 @@ module SU_MCP
           end
         end
 
-        if view_name
-          # Point the camera the right way; the zoom below sets the distance.
-          # Elevations and plans are orthographic so they measure true.
-          bounds = Geom::BoundingBox.new
-          if zoom_to
-            zoom_to.each { |e| bounds.add(e.bounds) }
-          else
-            bounds.add(model.bounds)
-          end
-          centre = bounds.empty? ? Geom::Point3d.new(0, 0, 0) : bounds.center
-          direction, up = STANDARD_VIEWS[view_name]
-          direction = Geom::Vector3d.new(*direction).normalize
-          eye = centre.offset(direction, [bounds.diagonal, 100.0].max * 2)
-          view.camera = Sketchup::Camera.new(eye, centre, Geom::Vector3d.new(*up), view_name == "iso")
-        end
-
         if framed
-          zoom_to ? view.zoom(zoom_to) : view.zoom_extents
+          # Elevations and plans are orthographic so they measure true. Zoom
+          # without a view keeps the current camera's direction.
+          if view_name
+            direction, up = STANDARD_VIEWS[view_name]
+            perspective = view_name == "iso"
+            fov = 30.0
+          else
+            cam = view.camera
+            direction = cam.eye.to_a.zip(cam.target.to_a).map { |e, t| e - t }
+            up = cam.up.to_a
+            perspective = cam.perspective?
+            fov = perspective ? cam.fov : 30.0
+          end
+          corners = (zoom_to || [model]).flat_map do |e|
+            bb = e.bounds
+            bb.empty? ? [] : (0..7).map { |i| bb.corner(i).to_a }
+          end
+          corners = [[0.0, 0.0, 0.0]] if corners.empty?
+          view.camera = framing_camera(corners, direction, up, perspective, fov, width.to_f / height)
         end
 
         view.write_image(path, width, height, antialias, compression)
@@ -3515,6 +3517,52 @@ module SU_MCP
         view.camera = saved if saved
       end
       { success: true, result: { path: path, width: width, height: height } }
+    end
+
+    # How much wider than the subject the frame is: 5% clear on each side.
+    FRAME_MARGIN = 1.1
+
+    # A camera looking along -direction that fits the points to an image of
+    # the given aspect (width / height), centred on them. View#zoom fits a
+    # bounding sphere with a margin of its own, which left a row of parts or
+    # a flat board a small strip in the middle of the image.
+    def framing_camera(points, direction, up, perspective, fov, aspect)
+      dot = lambda { |a, b| a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+      cross = lambda { |a, b| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+      unit = lambda { |a| l = Math.sqrt(dot[a, a]); a.map { |v| v / l } }
+      d = unit[direction.map(&:to_f)]
+      r = unit[cross[up.map(&:to_f), d]]
+      u = cross[d, r]
+
+      xs = points.map { |p| dot[p, r] }
+      ys = points.map { |p| dot[p, u] }
+      zs = points.map { |p| dot[p, d] }
+      mid = lambda { |vs| (vs.min + vs.max) / 2.0 }
+      target = (0..2).map { |i| r[i] * mid[xs] + u[i] * mid[ys] + d[i] * mid[zs] }
+
+      if perspective
+        # SketchUp's fov is the vertical angle; the image's aspect sets the rest.
+        tan_v = Math.tan(fov * Math::PI / 360) / FRAME_MARGIN
+        tan_h = tan_v * aspect
+        distance = points.map do |p|
+          rel = (0..2).map { |i| p[i] - target[i] }
+          depth = dot[rel, d]
+          [depth + dot[rel, r].abs / tan_h, depth + dot[rel, u].abs / tan_v].max
+        end.max
+      else
+        # Far enough back that the near clipping plane cuts nothing.
+        distance = [xs.max - xs.min, ys.max - ys.min, zs.max - zs.min, 100.0].max * 2
+      end
+      distance = [distance, 1.0].max
+      eye = (0..2).map { |i| target[i] + d[i] * distance }
+
+      camera = Sketchup::Camera.new(Geom::Point3d.new(*eye), Geom::Point3d.new(*target),
+                                    Geom::Vector3d.new(*u), perspective, fov)
+      unless perspective
+        span = [ys.max - ys.min, (xs.max - xs.min) / aspect].max
+        camera.height = [span * FRAME_MARGIN, 1.0].max
+      end
+      camera
     end
 
     # What a snapshot zooms to: nil for the whole model, else the entities.
