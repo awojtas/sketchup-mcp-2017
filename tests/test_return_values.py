@@ -84,6 +84,34 @@ def main():
         check(f"{tool.__name__}: off by default, on when asked",
               "verbose" not in sent[0] and sent[1].get("verbose") is True, repr(sent))
 
+    print("\nexport_scene returns the payload once, and a failure as one")
+    sent = {}
+
+    class Recording(FakeConnection):
+        def send_command(self, **kwargs):
+            sent.update(kwargs["params"])
+            return super().send_command(**kwargs)
+
+    exported = {"success": True, "path": "C:/t/x.png", "format": "png"}
+    server.get_sketchup_connection = lambda: Recording(exported)
+    out = json.loads(server.export_scene(SimpleNamespace(request_id=1)))
+    check("result is the export", out == {"success": True, "result": exported}, repr(out))
+    check("defaults to a 1920x1080 png",
+          sent == {"name": "export_scene", "arguments": {"format": "png", "width": 1920, "height": 1080}},
+          repr(sent))
+
+    server.export_scene(SimpleNamespace(request_id=1), format="skp")
+    check("no image size is sent for skp", sent["arguments"] == {"format": "skp"}, repr(sent))
+
+    class Failing:
+        def send_command(self, **_kwargs):
+            raise server.SketchupRubyError("This model has never been saved")
+
+    server.get_sketchup_connection = lambda: Failing()
+    out = json.loads(server.export_scene(SimpleNamespace(request_id=1), format="skp"))
+    check("a failure is success false with the reason",
+          out.get("success") is False and "never been saved" in out.get("error", ""), repr(out))
+
     print()
     if failures:
         print(f"{len(failures)} FAILED")

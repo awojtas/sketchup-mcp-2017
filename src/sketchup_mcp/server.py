@@ -576,24 +576,36 @@ def set_material(
 @mcp.tool()
 def export_scene(
     ctx: Context,
-    format: str = "skp"
+    format: str = "png",
+    width: int = 1920,
+    height: int = 1080,
 ) -> str:
-    """Export the current scene"""
-    try:
-        sketchup = get_sketchup_connection()
-        result = sketchup.send_command(
-            method="tools/call",
-            params={
-                "name": "export",
-                "arguments": {
-                    "format": format
-                }
-            },
-            request_id=ctx.request_id
-        )
-        return json.dumps(result)
-    except Exception as e:
-        return f"Error exporting scene: {str(e)}"
+    """Export the model to a new file and return its path.
+
+    Writes a timestamped file under %TEMP%\\sketchup_exports on the machine
+    running SketchUp; the open model is not moved or changed.
+
+    Args:
+        format: "png" (default) or "jpg" -- an image of the current view as it
+                stands. Works on any model, saved or not.
+                "skp" -- a copy of the model; the open model stays on its own
+                file. Refused for a model that has never been saved: save it
+                first, or export an image.
+                "dae" -- COLLADA, a 3D model.
+                "obj" -- may need SketchUp Pro, failing on Make with "exporter
+                is not available". Use dae there.
+                "stl" -- disabled: on Make 2017 it hangs SketchUp without
+                writing a file. Use File > Export in SketchUp instead.
+        width, height: image size in pixels. png and jpg only.
+
+    Returns {path, format}. A failure comes back with success false and the
+    reason, as with every other tool.
+    """
+    args: Dict[str, Any] = {"format": format}
+    if format.lower() in ("png", "jpg", "jpeg"):
+        args["width"] = width
+        args["height"] = height
+    return _call(ctx, "export_scene", args, timeout=LONG_TIMEOUT)
 
 @mcp.tool()
 def create_finger_joint(

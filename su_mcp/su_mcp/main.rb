@@ -1582,11 +1582,24 @@ module SU_MCP
       result
     end
 
+    # export_scene({ "format": "png", "width": 1920, "height": 1080 })
+    # Writes to a timestamped file in %TEMP%\sketchup_exports and returns its
+    # path. png is the default: it works on any model, saved or not.
     def export_scene(params)
       log "Exporting scene with params: #{params.inspect}"
+      params ||= {}
+      reject_unknown_params!(params, %w[format width height], "export_scene")
       model = Sketchup.active_model
       
-      format = params["format"] || "skp"
+      format = (params["format"] || "png").to_s
+      size = {}
+      %w[width height].each do |key|
+        value = params.fetch(key, key == "width" ? 1920 : 1080)
+        unless value.is_a?(Integer) && value > 0
+          raise "#{key} must be a whole number of pixels above 0, got #{value.inspect}"
+        end
+        size[key] = value
+      end
       
       begin
         # Create a temporary directory for exports
@@ -1602,6 +1615,13 @@ module SU_MCP
           # Export as SketchUp file
           export_path = File.join(temp_dir, "#{filename}.skp")
           log "Exporting to SketchUp file: #{export_path}"
+          # SketchUp 2017's save_copy raises "Model must be saved before
+          # copying." for a model that has never been saved, and save is no
+          # way round it: that is Save As, which moves the open model here.
+          if model.path.to_s.empty?
+            raise "This model has never been saved, so SketchUp can't save a " \
+                  "copy of it. Save it first (File > Save), or export png or jpg."
+          end
           # Not save, which is Save As: it moved the open model to this temp
           # file, so the user's own file silently stopped being updated.
           unless model.save_copy(export_path) && File.exist?(export_path)
@@ -1661,17 +1681,19 @@ module SU_MCP
           # Set up options for the export
           options = {
             :filename => export_path,
-            :width => params["width"] || 1920,
-            :height => params["height"] || 1080,
+            :width => size["width"],
+            :height => size["height"],
             :antialias => true,
             :transparent => (ext == "png")
           }
           
           # Export the image
-          view.write_image(options)
+          unless view.write_image(options) && File.exist?(export_path)
+            raise "SketchUp could not write the image to #{export_path}"
+          end
           
         else
-          raise "Unsupported export format: #{format}"
+          raise "Unsupported export format: #{format}. Use png, jpg, skp, dae, obj or stl."
         end
         
         log "Export completed successfully to: #{export_path}"
