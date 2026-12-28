@@ -37,6 +37,11 @@ module SU_MCP
 
     VERSION = "2.0.0"
 
+    # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
+    # tools against an extension reporting another. Raise both whenever a
+    # tool's name, arguments, units or result change.
+    PROTOCOL = 1
+
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
     # which is what raw Ruby in eval_ruby returns.
@@ -549,6 +554,7 @@ module SU_MCP
             result: {
               pong: true,
               version: VERSION,
+              protocol: PROTOCOL,
               time: Time.now.to_f,
               sketchup: {
                 version:        (Sketchup.version rescue nil),

@@ -12,7 +12,7 @@ Claude  ──stdio──▶  sketchup-mcp client  ──TCP 9876──▶  su_m
 
 - **The client** is a Python package. Claude starts it.
 - **The extension** runs inside SketchUp. You start its server from the menu every time you open SketchUp.
-- **Both must be the same version**, or tools can build at the wrong size.
+- **Both must come from the same release.** If they don't match, the client refuses to run tools.
 - **Claude and SketchUp must be on the same machine.** The server accepts local connections only, because `eval_ruby` runs any Ruby it is sent.
 
 ## Installation
@@ -87,7 +87,7 @@ The cube should measure 10 × 10 × 10 cm and sit on the ground.
 | Claude shows the server as `failed`, or `Connection closed` | Run `sketchup-mcp` in a new terminal to see the error. A working client logs `starting up` and waits; press Ctrl+C. If the command isn't found, repeat step 3. If it reports `No module named 'mcp.server.fastmcp'`, the client is older than v2.4.0: repeat step 3 with the latest version. |
 | Claude shows the server as connected, but tools fail | Start the server in SketchUp (step 5). Claude shows it as connected even when SketchUp isn't listening. |
 | Not sure the server is running | `netstat -ano \| findstr 9876` (Windows) or `lsof -nP -iTCP:9876 -sTCP:LISTEN` (macOS) should show a listener. |
-| Parts are 2.54 times too big, or a tool is unknown | The versions differ. Repeat steps 2 and 3 with the same version. |
+| An error says the extension and client "don't match", parts are 2.54 times too big, or a tool is unknown | The versions differ. Repeat steps 2 and 3 with the same version. |
 | Extension Manager shows the old version after an update | Close SketchUp completely and reopen it. |
 | `TypeError` at startup | The client came from PyPI, which is out of date. Repeat step 3. |
 | A tool call fails | Read the Ruby Console, or `sketchup_mcp.log` in the temp folder (`%TEMP%` on Windows). |
