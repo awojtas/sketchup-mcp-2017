@@ -176,7 +176,7 @@ Upstream's `su_mcp/package.rb` is left in place but is not the canonical builder
 
 Releases are tag-driven. Push `v<MAJOR>.<MINOR>.<PATCH>` and `.github/workflows/release.yml` runs the 2.2 compatibility check, builds the `.rbz`, and publishes a GitHub Release with the artifact attached.
 
-The tag is the **only** place a version is written. `build_rbz.py` stamps it into `extension.json` and the loader at build time. Don't reintroduce hardcoded version bumps — three copies had already drifted to 1.6.0 / 1.5.0 / 0.1.17 before this was centralised.
+The tag is the **only** place a version is written. `build_rbz.py` stamps it into `extension.json` and the loader at build time. The client reads it from the git tag through `setuptools-scm` when `uv` installs it. Don't reintroduce hardcoded version bumps — three copies had already drifted to 1.6.0 / 1.5.0 / 0.1.17 before this was centralised.
 
 The client and extension must come from the same version. Before tagging, set the `@v…` in the README's client install commands to the new tag.
 
