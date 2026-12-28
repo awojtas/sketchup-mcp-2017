@@ -127,6 +127,65 @@ server.send(:create_components, "items" => [
 ])
 check("create_components builds a frustum", model.active_entities.groups.first.manifold?)
 
+# A cube with top_dimensions is a square taper: a leg 4.5 cm square narrowing
+# to 3 cm, or a top that flares past the base on one axis.
+[[[4.5, 4.5, 24], [3, 3], "tapered leg"], [[4, 6, 10], [8, 5], "flared one way"]].each do |dims, top, what|
+  model = fresh_model
+  server.send(:create_component, "type" => "cube", "dimensions" => dims, "top_dimensions" => top)
+  group = model.active_entities.groups.first
+  check("tapered cube, #{what}: comes out solid", group.manifold?)
+  check("tapered cube, #{what}: is one undo step",
+        model.operations == [[:start, "MCP create_component"], [:commit]], model.operations.inspect)
+
+  wide = [[dims[0], top[0]].max, [dims[1], top[1]].max]
+  size = group.bounds.to_a[2, 3].map { |v| (v * 2.54).round(3) }
+  check("tapered cube, #{what}: spans its widest end and height", size == wide + [dims[2]], size.inspect)
+  corner = group.entities.points.transpose.map { |c| (c.min * 2.54).round(3) }
+  check("tapered cube, #{what}: its corner is at the position", corner == [0, 0, 0], corner.inspect)
+  ends = [0, dims[2]].map do |z|
+    at = group.entities.points.select { |p| (p[2] * 2.54 - z).abs < 1e-6 }.map { |p| p.map { |v| v * 2.54 } }
+    [0, 1].map { |a| [(at.map { |p| p[a] }.max - at.map { |p| p[a] }.min).round(3),
+                      ((at.map { |p| p[a] }.max + at.map { |p| p[a] }.min) / 2).round(3)] }
+  end
+  check("tapered cube, #{what}: base and top are the sizes asked for, centred on each other",
+        ends == [[[dims[0], wide[0] / 2.0], [dims[1], wide[1] / 2.0]],
+                 [[top[0], wide[0] / 2.0], [top[1], wide[1] / 2.0]]], ends.inspect)
+  check("tapered cube, #{what}: six faces", group.entities.faces.length == 6, group.entities.faces.length)
+  check("tapered cube, #{what}: every edge stays hard", group.entities.edges.none?(&:soft))
+
+  centre = (wide + [dims[2]]).map { |v| v / 2.0 / 2.54 }
+  outward = group.entities.faces.all? do |f|
+    mid = f.points.transpose.map { |c| c.inject(:+) / c.length }
+    f.normal % Geom::Vector3d.new(*mid.zip(centre).map { |a, b| a - b }) > 0
+  end
+  check("tapered cube, #{what}: every face points outward", outward)
+end
+
+model = fresh_model
+server.send(:create_component, "type" => "cube", "dimensions" => [1.8, 1.8, 9.6],
+                               "top_dimensions" => [1.2, 1.2], "units" => "in")
+xs = model.active_entities.groups.first.entities.points.select { |p| (p[2] - 9.6).abs < 1e-6 }.map(&:first)
+check("tapered cube: top_dimensions follow units", (xs.max - xs.min).round(3) == 1.2, xs.inspect)
+
+[[{ "type" => "cube", "top_dimensions" => [3] }, "top_dimensions"],
+ [{ "type" => "cube", "top_dimensions" => [0, 3] }, "top_dimensions"],
+ [{ "type" => "cube", "top_dimensions" => ["3", 3] }, "top_dimensions"],
+ [{ "type" => "cube", "top_dimensions" => 3 }, "top_dimensions"],
+ [{ "type" => "cylinder", "top_dimensions" => [3, 3] }, "cube"],
+ [{ "type" => "frustum", "top_diameter" => 3, "top_dimensions" => [3, 3] }, "cube"]].each do |spec, says|
+  model = fresh_model
+  err = attempt(server, :create_component, spec)
+  check("refuses #{spec.inspect}", err && err.include?(says), err.inspect)
+  check("#{spec.inspect}: nothing drawn or opened",
+        model.active_entities.groups.empty? && model.operations.empty?)
+end
+
+model = fresh_model
+server.send(:create_components, "items" => [
+  { "type" => "cube", "dimensions" => [4.5, 4.5, 24], "top_dimensions" => [3, 3] }
+])
+check("create_components builds a tapered cube", model.active_entities.groups.first.manifold?)
+
 [[[10, -5, 0], "negative"], [[10, 10], "short"], [[10, "ten", 10], "non-numeric"],
  [[10, 10, 0.0 / 0], "NaN"]].each do |dims, what|
   model = fresh_model
