@@ -1099,7 +1099,7 @@ def snapshot(ctx: Context, width: int = 1600, height: int = 1000,
                           perspective: bool, fov: float}. Lengths in CM.
                 For a custom angle; not with view. Left set after the render.
         antialias: Enable 2x AA.
-        path: Destination path (default: temp file).
+        path: Destination path (default: temp file). Missing folders are created.
         compression: PNG compression 0..1.
         as_image: Return the render itself, plus JSON metadata. Set false for
                   just the path -- useful when writing a file for a human.

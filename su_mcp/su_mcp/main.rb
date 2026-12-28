@@ -3149,7 +3149,8 @@ module SU_MCP
       height = (params["height"] || 1000).to_i
       antialias = params["antialias"] != false
       compression = (params["compression"] || 0.9).to_f
-      path = params["path"] || File.join(Dir.tmpdir, "sketchup_mcp_snapshot_#{Time.now.to_i}.png")
+      # Absolute, so the client finds the same file SketchUp wrote.
+      path = File.expand_path(params["path"] || File.join(Dir.tmpdir, "sketchup_mcp_snapshot_#{Time.now.to_i}.png"))
 
       model = Sketchup.active_model
       view = model.active_view
@@ -3164,6 +3165,12 @@ module SU_MCP
       # Resolved before the camera moves, so a bad id changes nothing.
       zoom_to = params["zoom"].nil? ? nil : zoom_targets(model, params["zoom"])
       framed = view_name || !params["zoom"].nil?
+      # write_image returns false, rather than raising, into a missing folder.
+      begin
+        FileUtils.mkdir_p(File.dirname(path))
+      rescue SystemCallError => e
+        raise "snapshot: could not create the folder for #{path} (#{e.message})"
+      end
       saved = framed ? copy_camera(view.camera) : nil
 
       begin
@@ -3206,7 +3213,9 @@ module SU_MCP
           zoom_to ? view.zoom(zoom_to) : view.zoom_extents
         end
 
-        view.write_image(path, width, height, antialias, compression)
+        unless view.write_image(path, width, height, antialias, compression) && File.exist?(path)
+          raise "snapshot: SketchUp could not write the image to #{path}"
+        end
       ensure
         view.camera = saved if saved
       end

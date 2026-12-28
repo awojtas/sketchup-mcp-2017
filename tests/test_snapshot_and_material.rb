@@ -100,7 +100,11 @@ class FakeView
   def camera=(c); @cameras << c; @camera = c; end
   def zoom(ents); @zoomed << ents; end
   def zoom_extents; @zoomed << :extents; end
-  def write_image(*); @rendered_with = @camera; true; end
+  def write_image(path, *)
+    @rendered_with = @camera
+    File.write(path, "png")
+    true
+  end
 end
 
 class FakeSelection
@@ -264,6 +268,37 @@ model.instance_variable_set(:@active_view, FailingView.new(user))
 raises(/disk full/) { server.send(:snapshot, "view" => "left") }
 check("a failed render still puts the camera back",
       model.active_view.camera.eye.to_a == user.eye.to_a, model.active_view.camera.eye.to_a.inspect)
+
+# write_image returns false, without raising, into a missing folder, and
+# snapshot used to report success anyway.
+class FalseView < FakeView
+  def write_image(*); false; end
+end
+class SilentView < FakeView
+  def write_image(*); true; end
+end
+Dir.mktmpdir do |dir|
+  model, = fresh
+  target = File.join(dir, "docs", "images", "x.png")
+  result = server.send(:snapshot, "path" => target)
+  check("a missing folder is created and the image written",
+        File.file?(target) && result[:result][:path] == File.expand_path(target), result.inspect)
+
+  [[FalseView, "write_image returning false is an error, not success"],
+   [SilentView, "no file on disk is an error, even when write_image says true"]].each do |klass, label|
+    model, user = fresh
+    model.instance_variable_set(:@active_view, klass.new(user))
+    ok, msg = raises(/could not write the image/) { server.send(:snapshot, "path" => File.join(dir, "#{klass}.png")) }
+    check(label, ok, msg)
+  end
+
+  blocker = File.join(dir, "blocker")
+  File.write(blocker, "")
+  model, = fresh
+  ok, msg = raises(/could not create the folder/) { server.send(:snapshot, "view" => "front", "path" => File.join(blocker, "x.png")) }
+  check("a folder that cannot be created is refused", ok, msg)
+  check("  before the camera moved", model.active_view.cameras.empty?, model.active_view.cameras.length)
+end
 
 puts "\narray_copy of a component instance"
 class Sketchup::ComponentInstance
