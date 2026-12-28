@@ -242,8 +242,8 @@ end
 
 _, _, result = works("blind, default depth", front, side)
 if result
-  check("defaults to two thirds of board1's thickness when that is shallower",
-        (result[:depth_into_first_cm] - 1.267).abs < 1e-9 && !result[:through_first], result.inspect)
+  check("defaults to two thirds of board1's thickness, to 0.1 mm, when that is shallower",
+        result[:depth_into_first_cm] == 1.27 && !result[:through_first], result.inspect)
   check("blind holes stop inside board1", $placed.all? { |d| d.low > 0.6 }, $placed.map(&:low).inspect)
 end
 _, _, result = works("blind, depth_into_first", front, side, "depth_into_first" => 1.0)
@@ -302,6 +302,19 @@ refused("a negative depth", front, side, { "depth_into_second" => -1 }, /greater
 refused("spaced along the dowels", front, side, { "across" => "y" }, /across cannot be y/)
 refused("an unknown argument", front, side, { "plugs" => true }, /unknown argument\(s\): plugs/)
 
+# Holes in a shared board go into every copy, dowels only into this joint.
+shared_board = Board.new(1, *front)
+shared_board.definition.instances << Struct.new(:entityID).new(9)
+begin
+  $placed = Placed.new
+  $server.boards = { 1 => shared_board, 2 => Board.new(2, *side) }
+  $server.send(:create_dowel_joint, { "board1_id" => "1", "board2_id" => "2", "all_instances" => true }.merge(BASE))
+  check("all_instances on a shared board: refused", false, "it was bored")
+rescue StandardError => e
+  check("all_instances on a shared board: refused",
+        e.message.include?("dowels go only into this joint") && shared_board.cuts.empty?, e.message)
+end
+
 puts "\nchecked before commit"
 $server.skip_cut = 2
 refused("a board that lost no material", front, side, {}, /board2 #2 lost 0.0 cm3/)
@@ -328,6 +341,14 @@ model = Struct.new(:definitions).new(Defs.new({ "Dowel 8x40mm" => existing }))
 real = SU_MCP::Server.new
 check("an existing dowel of that size is reused",
       real.send(:dowel_definition, model, 0.8, 4.0).equal?(existing))
+# Lengths from the default depth can differ below 0.1 mm. The names must too,
+# or the second is refused as a clash with the first.
+begin
+  real.send(:dowel_definition, Struct.new(:definitions).new(Defs.new({})), 0.8, 4.2667)
+  check("the name carries the length to 0.01 mm", false, "nothing was added")
+rescue StandardError => e
+  check("the name carries the length to 0.01 mm", e.message == "added Dowel 8x42.67mm", e.message)
+end
 begin
   real.send(:dowel_definition, Struct.new(:definitions).new(Defs.new({ "Dowel 8x40.5mm" => existing })), 0.8, 4.05)
   check("a different part under a dowel's name is refused", false, "it was reused")

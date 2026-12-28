@@ -788,7 +788,8 @@ def create_dowel_joint(
         depth_into_second: hole depth into board2, in CENTIMETRES.
         depth_into_first: hole depth into board1, in CENTIMETRES. Defaults to
                     the smaller of depth_into_second and two thirds of
-                    board1's thickness along the dowels. Not with through_first.
+                    board1's thickness along the dowels, to 0.1 mm. Not with
+                    through_first.
         through_first: bore right through board1, so the dowel ends show
                     flush on its outer face.
         across:     "x", "y" or "z" -- the axis the dowels are spaced along.
@@ -796,7 +797,10 @@ def create_dowel_joint(
                     they are centred on the other.
         verbose:    also return each board's full stats before and after.
         all_instances, make_unique: for a board that is one instance of a
-                    shared component -- see cut_pocket.
+                    shared component -- see cut_pocket. all_instances is
+                    refused for such a board: every copy would be bored but
+                    only this joint doweled. It is accepted for boards inside
+                    a repeated component, whose dowels repeat with it.
 
     The dowels are instances of one definition per size, named like
     "Dowel 8x40mm", so cut_list counts them and later joints reuse it.

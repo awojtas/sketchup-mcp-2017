@@ -3474,6 +3474,14 @@ module SU_MCP
       end
 
       a, b, shared, before_a, before_b = joint_boards(model, params, name, %w[board1_id board2_id])
+      [[a, "board1"], [b, "board2"]].each do |board, role|
+        plan = shared[board.entityID]
+        next unless plan && plan[:instances]
+        raise "#{name}: #{role} ##{board.entityID} is one of #{plan[:instances].length} " \
+              "instances of '#{board.definition.name}'. Holes bored into it go into " \
+              "every one, but the dowels go only into this joint. Pass make_unique: " \
+              "true, or dowel each joint in turn."
+      end
       contact = joint_contact_cm(a, b)
       axis = contact[:axis]
       plane = contact[:plane]
@@ -3487,7 +3495,9 @@ module SU_MCP
       if through
         depth1 = thick_a
       else
-        depth1 ||= [depth2, thick_a * 2.0 / 3.0].min
+        # Rounded to 0.1 mm so dowels from boards of one thickness share a
+        # definition rather than differing in the last decimal.
+        depth1 ||= [depth2, (thick_a * 2.0 / 3.0).round(2)].min
         if depth1 >= thick_a - 1e-6
           raise "depth_into_first of #{depth1.round(3)} cm would break out of board1, " \
                 "which is #{thick_a.round(3)} cm thick along #{AXIS_NAMES[axis]}. " \
@@ -3673,8 +3683,8 @@ module SU_MCP
     # later joint with the same dowels reuses it. Drawn standing on its own
     # origin, centred on it, as the same polygon the holes are bored with.
     def dowel_definition(model, diameter_cm, length_cm)
-      label = "Dowel #{cut_list_number((diameter_cm * 10).round(1))}x" \
-              "#{cut_list_number((length_cm * 10).round(1))}mm"
+      label = "Dowel #{cut_list_number((diameter_cm * 10).round(2))}x" \
+              "#{cut_list_number((length_cm * 10).round(2))}mm"
       definition = model.definitions[label]
       if definition && definition.entities.length > 0
         bb = definition.bounds
