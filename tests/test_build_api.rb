@@ -65,6 +65,24 @@ check("part: millimetres", rail && (rail.bounds.width - 60 / 2.54).abs < 1e-9 &&
 err = script(server, 'SU_MCP::Build.part("Rail", [0, 0, 0], [1, 1, 1], units: "in")')
 check("part: units other than cm and mm are refused", err.to_s.include?('"cm" or "mm"'), err.inspect)
 
+# A frustum: the same part the create_component tool makes, top_diameter
+# scaled like the other lengths.
+model = fresh_model
+server.send(:create_component, "type" => "frustum", "position" => [0, 0, 0],
+                               "dimensions" => [4, 4, 40], "top_diameter" => 2.5)
+tool_points = model.active_entities.groups.first.entities.points
+[['SU_MCP::Build.part("Leg", [0, 0, 0], [4, 4, 40], type: "frustum", top_diameter: 2.5)', "cm"],
+ ['SU_MCP::Build.part("Leg", [0, 0, 0], [40, 40, 400], type: "frustum", top_diameter: 25, units: "mm")',
+  "mm"]].each do |code, units|
+  model = fresh_model
+  result = script(server, code)
+  leg = model.active_entities.groups.first
+  check("part: a frustum in #{units}, as create_component makes it",
+        leg && leg.entities.points.length == tool_points.length &&
+        leg.entities.points.zip(tool_points).all? { |a, b| a.to_a.zip(b.to_a).all? { |p, q| (p - q).abs < 1e-9 } },
+        result.inspect)
+end
+
 # A bore: cut_hole's round profile on the face, pushed in by cut_pocket.
 model = fresh_model
 $cut_done = false

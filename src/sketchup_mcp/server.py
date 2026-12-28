@@ -1170,7 +1170,7 @@ def eval_ruby(
     Build scripts: `SU_MCP::Build` runs the tools' own geometry code, so a
     script needn't re-implement it. Lengths are cm, or mm with `units: "mm"`;
     parts are entities or entityIDs, and each call returns entities:
-    `part(name, position, size, type:, material:, component:)`,
+    `part(name, position, size, type:, top_diameter:, material:, component:)`,
     `bore(part, centre, normal, diameter, depth, through:)`, `pocket(part, points,
     depth)`, `mortise_tenon(mortise, tenon, width:, height:, across:)`,
     `dovetail(tail, pin, tails:, angle:, across:)`, `finger_joint(a, b,
