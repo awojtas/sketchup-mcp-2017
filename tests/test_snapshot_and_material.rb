@@ -33,6 +33,11 @@ module Geom
     def add(other); @pts.concat(other.points); self; end
     def points; @pts; end
     def empty?; @pts.empty?; end
+    def corner(i)
+      lo = (0..2).map { |a| @pts.map { |p| p.to_a[a] }.min }
+      hi = (0..2).map { |a| @pts.map { |p| p.to_a[a] }.max }
+      Point3d.new(*(0..2).map { |a| i[a] == 1 ? hi[a] : lo[a] })
+    end
     def center
       Point3d.new(*(0..2).map { |i| @pts.map { |p| p.to_a[i] }.minmax.inject(:+) / 2.0 })
     end
@@ -111,6 +116,7 @@ end
 class FakeModel
   attr_reader :materials, :active_view, :selection
   attr_accessor :parts
+  attr_writer :bounds
   def initialize(materials: FakeMaterials.new, view: nil, selection: [], parts: {})
     @materials = materials
     @active_view = view
@@ -118,7 +124,7 @@ class FakeModel
     @parts = parts
   end
   def find_entity_by_id(id); @parts[id]; end
-  def bounds; box([0, 0, 0], [100, 50, 20]); end
+  def bounds; @bounds || box([0, 0, 0], [100, 50, 20]); end
 end
 
 $failures = 0
@@ -193,16 +199,45 @@ def fresh(selection: [], parts: {})
   [model, user]
 end
 
+# How far across the frame the boxes reach: 1.0 touches the nearer edge, over
+# 1.0 is cut off. Works the projection out from the camera alone, so it holds
+# whatever way the code under test arrived at that camera.
+def fill(cam, boxes, aspect = 1.6)
+  sub = lambda { |a, b| (0..2).map { |i| a[i] - b[i] } }
+  dot = lambda { |a, b| (0..2).inject(0.0) { |s, i| s + a[i] * b[i] } }
+  cross = lambda { |a, b| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+  unit = lambda { |a| l = Math.sqrt(dot[a, a]); a.map { |v| v / l } }
+  d = unit[sub[cam.eye.to_a, cam.target.to_a]]
+  r = unit[cross[cam.up.to_a, d]]
+  u = cross[d, r]
+  boxes.flat_map { |b| (0..7).map { |i| b.corner(i).to_a } }.map do |p|
+    if cam.perspective?
+      rel = sub[p, cam.eye.to_a]
+      depth = -dot[rel, d]
+      t = Math.tan(cam.fov * Math::PI / 360)
+      [dot[rel, r].abs / (depth * t * aspect), dot[rel, u].abs / (depth * t)].max
+    else
+      rel = sub[p, cam.target.to_a]
+      [dot[rel, r].abs / (cam.height / 2 * aspect), dot[rel, u].abs / (cam.height / 2)].max
+    end
+  end.max
+end
+
+def snug?(f); f > 0.85 && f <= 1.0; end
+
 model, user = fresh
 server.send(:snapshot, "view" => "front")
 view = model.active_view
 shot = view.rendered_with
 check("front: rendered looking along +Y",
-      shot.eye.y < shot.target.y && shot.eye.x == shot.target.x && shot.eye.z == shot.target.z,
+      shot.eye.y < shot.target.y && (shot.eye.x - shot.target.x).abs < 1e-9 &&
+        (shot.eye.z - shot.target.z).abs < 1e-9,
       [shot.eye.to_a, shot.target.to_a].inspect)
 check("front: orthographic", !shot.perspective?)
-check("front: framed on the whole model", view.zoomed == [:extents], view.zoomed.inspect)
-check("front: centred on the model", shot.target.to_a == [50, 25, 10], shot.target.to_a.inspect)
+f = fill(shot, [model.bounds])
+check("front: the whole model fills the frame", snug?(f), f)
+check("front: centred on the model",
+      shot.target.to_a.zip([50, 25, 10]).all? { |a, b| (a - b).abs < 1e-9 }, shot.target.to_a.inspect)
 check("front: the user's camera is put back",
       view.camera.eye.to_a == user.eye.to_a && view.camera.fov == 35.0 && view.camera.perspective?,
       view.camera.eye.to_a.inspect)
@@ -224,20 +259,52 @@ leg = FakePart.new(5, box([200, 200, 0], [210, 210, 70]))
 model, = fresh(parts: { 5 => leg })
 server.send(:snapshot, "view" => "iso", "zoom" => [5])
 view = model.active_view
-check("zoom ids: framed on those entities", view.zoomed == [[leg]], view.zoomed.inspect)
-check("zoom ids: centred on them", view.rendered_with.target.to_a == [205, 205, 35],
+f = fill(view.rendered_with, [leg.bounds])
+check("zoom ids: those entities fill the frame", snug?(f), f)
+check("zoom ids: centred on them",
+      view.rendered_with.target.to_a.zip([205, 205, 35]).all? { |a, b| (a - b).abs < 1e-9 },
       view.rendered_with.target.to_a.inspect)
 
+# Issue #70: five 10 cm parts in a row, and a lone flat box. View#zoom fitted
+# a sphere round them, so the row took a quarter of the frame and the box 35%.
+row = (0..4).map { |i| FakePart.new(10 + i, box([i * 20, 0, 0], [i * 20 + 10, 10, 10])) }
+%w[front iso].each do |name|
+  model, = fresh(parts: Hash[row.map { |p| [p.entityID, p] }])
+  server.send(:snapshot, "view" => name, "zoom" => row.map(&:entityID))
+  f = fill(model.active_view.rendered_with, row.map(&:bounds))
+  check("#{name}: a row of parts fills the frame", snug?(f), f)
+end
+
 model, = fresh
+model.bounds = box([0, 0, 0], [30, 20, 10])
+server.send(:snapshot, "view" => "iso", "zoom" => "extents")
+f = fill(model.active_view.rendered_with, [model.bounds])
+check("iso extents: a lone box fills the frame", snug?(f), f)
+
+model, = fresh
+model.bounds = box([0, 0, 0], [30, 20, 10])
+server.send(:snapshot, "view" => "top", "width" => 600, "height" => 1200)
+f = fill(model.active_view.rendered_with, [model.bounds], 0.5)
+check("top: a tall image still fits the width", snug?(f), f)
+
+model, user = fresh
 server.send(:snapshot, "zoom" => "extents")
-check("zoom alone: zooms extents without turning the camera",
-      model.active_view.zoomed == [:extents] && model.active_view.cameras.length == 1,
-      model.active_view.cameras.length)
+shot = model.active_view.rendered_with
+heading = lambda do |cam|
+  v = (0..2).map { |i| cam.eye.to_a[i] - cam.target.to_a[i] }
+  l = Math.sqrt(v.inject(0.0) { |s, c| s + c * c })
+  v.map { |c| c / l }
+end
+was, now = heading[user], heading[shot]
+check("zoom alone: keeps the camera's direction",
+      was.zip(now).all? { |a, b| (a - b).abs < 1e-9 }, [was, now].inspect)
+f = fill(shot, [model.bounds])
+check("zoom alone: the whole model fills the frame", snug?(f), f)
 
 model, = fresh(selection: [leg])
 server.send(:snapshot, "zoom" => "selection")
-check("zoom selection: framed on the selection", model.active_view.zoomed == [[leg]],
-      model.active_view.zoomed.inspect)
+f = fill(model.active_view.rendered_with, [leg.bounds])
+check("zoom selection: the selection fills the frame", snug?(f), f)
 
 model, = fresh
 server.send(:snapshot, {})
