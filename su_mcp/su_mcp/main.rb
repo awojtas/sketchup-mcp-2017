@@ -40,7 +40,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 13
+    PROTOCOL = 14
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -1572,11 +1572,11 @@ module SU_MCP
       end
     end
 
-    COMPONENT_TYPES = %w[cube cylinder sphere cone]
-    COMPONENT_PARAMS = %w[type position dimensions units name component]
+    COMPONENT_TYPES = %w[cube cylinder sphere cone frustum]
+    COMPONENT_PARAMS = %w[type position dimensions units name component top_diameter]
 
     # Round parts are inscribed polygons of this many sides, so they come out
-    # a little under true volume: about 1.1% for a cylinder or cone.
+    # a little under true volume: about 1.1% for a cylinder, cone or frustum.
     ROUND_SEGMENTS = 24
 
     # One undo step: add_group, add_face and pushpull each land in the undo
@@ -1648,7 +1648,17 @@ module SU_MCP
         raise ArgumentError, "component needs a name: it becomes the name of the shared definition"
       end
 
-      round = { "cylinder" => 2, "cone" => 2, "sphere" => 3 }[type]
+      top = spec["top_diameter"]
+      if type == "frustum"
+        unless top.is_a?(Numeric) && top.to_f.finite? && top > 0
+          raise ArgumentError, "a frustum needs top_diameter, the diameter of its top end, " \
+                               "greater than 0, got #{top.inspect}. For a point, use a cone."
+        end
+      elsif !top.nil?
+        raise ArgumentError, "top_diameter is only for a frustum, not a #{type}"
+      end
+
+      round = { "cylinder" => 2, "cone" => 2, "frustum" => 2, "sphere" => 3 }[type]
       if round && dims.first(round).map(&:to_f).uniq.length > 1
         raise ArgumentError, "a #{type}'s first #{round} dimensions are its diameter and must be " \
                              "equal, got #{dims.inspect}. Ovals aren't supported."
@@ -1701,6 +1711,37 @@ module SU_MCP
           side = entities.add_face(point, rim[(i + 1) % rim.length], apex)
           side.reverse! if side.normal.z < 0
         end
+      when "frustum"
+        # Centred on the wider end, so position stays the corner of the bounds
+        # when the top flares out past the base.
+        top_radius = params["top_diameter"].to_f * scale / 2.0
+        centre = [[radius, top_radius].max] * 2
+        base_circle = entities.add_circle(centre + [0], up, radius, ROUND_SEGMENTS)
+        top_circle = entities.add_circle(centre + [dims[2]], up, top_radius, ROUND_SEGMENTS)
+        base = entities.add_face(base_circle)
+        base.reverse! if base.normal.z > 0
+        top = entities.add_face(top_circle)
+        top.reverse! if top.normal.z < 0
+
+        # Each side joins a base vertex to the top vertex on the same bearing,
+        # matched by direction rather than trusting both circles to start alike.
+        bearing = lambda { |p| Geom::Vector3d.new(p[0] - centre[0], p[1] - centre[1], 0) }
+        rim = base_circle.map { |edge| edge.start.position }
+        crown = top_circle.map { |edge| edge.start.position }
+        crown = rim.map { |p| crown.max_by { |q| bearing.call(p) % bearing.call(q) } }
+        sides = rim.each_index.map do |i|
+          j = (i + 1) % rim.length
+          side = entities.add_face(rim[i], rim[j], crown[j], crown[i])
+          side.reverse! if side.normal % bearing.call(rim[i]) < 0
+          side
+        end
+        # Only between sides: a squat or flared frustum meets its cap at well
+        # under 45 degrees, which soften_facets would take for a facet.
+        entities.grep(Sketchup::Edge).each do |edge|
+          next unless edge.faces.length == 2 && edge.faces.all? { |f| sides.include?(f) }
+          edge.soft = true
+          edge.smooth = true
+        end
       when "sphere"
         # Triangles at the poles. These used to be quads with two corners on
         # the pole, which add_face refuses, so the sphere was left open there.
@@ -1732,7 +1773,7 @@ module SU_MCP
         end
       end
 
-      soften_facets(entities) unless params["type"] == "cube"
+      soften_facets(entities) unless %w[cube frustum].include?(params["type"])
       return active.add_instance(definition, placement) if definition
       group.name = params["name"] if params["name"]
       group.transformation = placement

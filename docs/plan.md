@@ -100,7 +100,7 @@ Assembly Instructions: Generate step-by-step guides
 Bill of Materials: List all required parts and hardware
 Implementation Plan
 Phase 1: Core Functionality (Current)
-✅ Basic shapes (cube, cylinder, sphere, cone)
+✅ Basic shapes (cube, cylinder, sphere, cone, frustum)
 ✅ Basic transformations (move, rotate, scale)
 ✅ Basic materials
 ✅ Export functionality
