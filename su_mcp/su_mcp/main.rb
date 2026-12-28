@@ -2205,6 +2205,20 @@ module SU_MCP
           end
           raise "could not find the profile drawn at #{where}" unless profile
           raise "Follow Me failed along #{where}" unless profile.followme(path)
+
+          # Follow Me cuts the sweep but leaves the profile standing at the
+          # start of the path, a flap whose outer edges have one face each.
+          # The material at the corner is gone, so any face still through it
+          # is that flap.
+          flap = entities.grep(Sketchup::Face).select do |f|
+            f.classify_point(inside) == Sketchup::Face::PointInside
+          end
+          unless flap.empty?
+            edges = flap.map(&:edges).flatten.uniq
+            entities.erase_entities(flap)
+            loose = edges.select { |e| e.valid? && e.faces.empty? }
+            entities.erase_entities(loose) unless loose.empty?
+          end
         end
 
         after = solid_stats(target)

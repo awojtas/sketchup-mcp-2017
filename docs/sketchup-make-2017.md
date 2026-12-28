@@ -84,6 +84,10 @@ disc = g.entities.grep(Sketchup::Face).find do |f|
 end
 ```
 
+### `followme` leaves its profile standing at the start of the path
+
+Drawing a chamfer triangle on the end face of a box edge and calling `profile.followme([edge])` returns `true` and cuts the sweep, but the profile face stays behind at the start, still in the end face's plane. Its two outer edges then have one face each and the cut line has three, so the solid is non-manifold. Erase that face, then any of its edges left with no faces.
+
 ### `BoundingBox` accessors are not named after the axes
 
 `#width` is X, but **`#height` is Y and `#depth` is Z**. Reading `height` as the vertical extent gives a confidently wrong answer for any model that isn't a cube.
@@ -143,5 +147,5 @@ Still to confirm on a real install:
 4. `eval_ruby` raising an error — does it propagate cleanly rather than killing the connection?
 5. The v2.0.0 tools: `batch`, `snapshot`, `measure`, `select`, `list_definitions`, `list_instances`, `units_info`, `undo_last`, `transaction`.
 6. macOS Make 2017 — untried. The `tmpdir` fix is macOS-specific and unexercised.
-7. `chamfer_edges` and `fillet_edges` — written without a SketchUp to run them. Does Follow Me remove the profile along the edge, and mitre the corners of a closed loop of edges?
+7. `chamfer_edges` and `fillet_edges` — the profile left at the start of the sweep is now erased, but that fix has not been run yet. Do one edge, a run of two, and a closed loop of four top edges each leave a manifold solid, with mitred corners on the loop?
 8. `snapshot` with `view` and `zoom` — is the render framed, or does it catch the previous camera mid-transition?
