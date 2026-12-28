@@ -40,7 +40,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 1
+    PROTOCOL = 2
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -760,26 +760,38 @@ module SU_MCP
 
     # Every face in the model with its world transform and container path.
     # `glued` marks faces sitting anywhere inside a glue-to component.
+    # `solid` marks faces whose own container is a closed solid.
     def each_world_face(model)
       found = []
-      walk = lambda do |entities, transform, path, glued|
+      walk = lambda do |entities, transform, path, glued, solid|
         entities.each do |e|
           if e.is_a?(Sketchup::Face)
             found << { :face => e, :transform => transform, :path => path,
-                       :glued => glued }
+                       :glued => glued, :solid => solid }
           elsif e.is_a?(Sketchup::Group)
             label = e.name.to_s.empty? ? "Group##{e.entityID}" : "#{e.name}##{e.entityID}"
             walk.call(e.entities, transform * e.transformation, path + [label],
-                      glued || glue_to_container?(e))
+                      glued || glue_to_container?(e), (e.manifold? rescue false))
           elsif e.is_a?(Sketchup::ComponentInstance)
             label = e.definition.name.to_s.empty? ? "Instance##{e.entityID}" : "#{e.definition.name}##{e.entityID}"
             walk.call(e.definition.entities, transform * e.transformation, path + [label],
-                      glued || glue_to_container?(e))
+                      glued || glue_to_container?(e), (e.manifold? rescue false))
           end
         end
       end
-      walk.call(model.entities, Geom::Transformation.new, [], false)
+      walk.call(model.entities, Geom::Transformation.new, [], false, false)
       found
+    end
+
+    # Two parts that touch -- stacked posts, the mating faces of a finger
+    # joint, a rail on a ledger -- put two faces on the same plane, back to
+    # back. When both belong to closed solids, each face is buried against the
+    # other solid, so neither can be seen and nothing flickers: that is
+    # contact, not a fault. Facing the SAME way, the two solids lie on the same
+    # side of the plane and share volume there, which is still reported. A
+    # loose face is not enclosed and can still flicker either way.
+    def solid_contact?(a, b)
+      a[:solid] && b[:solid] && (a[:normal] % b[:normal]) < 0
     end
 
     # Do these two faces cover any of the same area? Sampled across the region
@@ -854,6 +866,7 @@ module SU_MCP
 
       overlaps = []
       by_design = 0
+      touching = 0
       buckets.each_value do |group|
         next if group.length < 2
         group.each_with_index do |a, i|
@@ -868,6 +881,10 @@ module SU_MCP
             # mixed case is excused.
             if a[:glued] != b[:glued]
               by_design += 1
+              next
+            end
+            if solid_contact?(a, b)
+              touching += 1
               next
             end
             overlaps << {
@@ -912,6 +929,7 @@ module SU_MCP
             count: overlaps.length,
             shown: [overlaps.length, limit].min,
             by_design_ignored: by_design,
+            touching_ignored: touching,
             note: "Two faces on the same plane covering the same area. The " \
                   "depth buffer has no way to order them, so the surface " \
                   "flickers between them as the camera moves. Usually one is " \
@@ -928,6 +946,12 @@ module SU_MCP
                   "carries glued on each side; where that is true, move the " \
                   "component within its plane or delete it, never merge it " \
                   "into its host.",
+            touching_note: "touching_ignored counts back-to-back faces of two " \
+                  "closed solids -- parts in contact, like stacked posts or " \
+                  "the mating faces of a joint. Each face is buried against " \
+                  "the other solid, so nothing flickers. Solids that overlap " \
+                  "flush, facing the same way, are still reported. Parts that " \
+                  "share volume without a common face are not detected.",
             pairs: overlaps[0, limit]
           },
           open_shells: {
@@ -1988,15 +2012,17 @@ module SU_MCP
       end
     end
 
-    # Solid operations are a SketchUp Pro feature. Checking for the method is
-    # more reliable than is_pro?, which reports entitlement rather than what is
-    # actually callable.
+    # Solid operations are a SketchUp Pro feature. The methods existing is not
+    # enough: Make 2017 defines Group#subtract and friends, then raises
+    # "'subtract' is a Pro only feature" when they are called. is_pro? is what
+    # decides it -- true on Pro and during Make's Pro trial, when they work.
     def solid_tools_available?
       # Lets the Make/non-Pro path be exercised on a Pro (or trial) install,
       # rather than waiting for a licence to lapse to find out what breaks.
       return false if ENV['SKETCHUP_MCP_NO_SOLID_TOOLS'] == '1'
 
-      Sketchup::Group.instance_methods.include?(:subtract) &&
+      Sketchup.is_pro? == true &&
+        Sketchup::Group.instance_methods.include?(:subtract) &&
         Sketchup::Group.instance_methods.include?(:union)
     rescue StandardError
       false
@@ -3087,7 +3113,9 @@ module SU_MCP
           name: d.name,
           guid: (d.guid rescue nil),
           instance_count: d.count_instances,
-          is_component: d.is_a?(Sketchup::ComponentDefinition)
+          # Every entry here is a ComponentDefinition, groups' and images'
+          # included, so the class says nothing.
+          is_component: !(d.group? || d.image?)
         }
         if include_bounds
           bb = d.bounds
@@ -3156,10 +3184,17 @@ module SU_MCP
       { success: true, result: { count: collected.size, instances: collected, truncated: collected.size >= limit } }
     end
 
+    # The filter is in centimetres; SketchUp's bounds are in inches.
     def pass_bb_filter?(bb, filter)
       return true unless filter
-      min = filter["min"]; max = filter["max"]
-      return true unless min && max
+      min, max = filter.is_a?(Hash) ? [filter["min"], filter["max"]] : []
+      valid = [min, max].all? do |p|
+        p.is_a?(Array) && p.length == 3 && p.all? { |v| v.is_a?(Numeric) }
+      end
+      raise "list_instances: bounds must be {\"min\": [x,y,z], \"max\": [x,y,z]} " \
+            "in centimetres, got #{filter.inspect}" unless valid
+      min = min.map { |v| v / 2.54 }
+      max = max.map { |v| v / 2.54 }
       !(bb.max.x < min[0] || bb.min.x > max[0] ||
         bb.max.y < min[1] || bb.min.y > max[1] ||
         bb.max.z < min[2] || bb.min.z > max[2])
