@@ -28,6 +28,8 @@ When adding Ruby, target Ruby 2.2 syntax and guard any API that postdates Sketch
 
 The two halves communicate over a JSON-over-TCP socket on port 9876.
 
+When you change a tool's name, arguments, units or result, raise `PROTOCOL` in both `server.py` and `main.rb`. The client refuses to run tools against an extension whose number differs.
+
 `su_mcp.rb` at the **repo root** is a stale duplicate of the packaged loader at `su_mcp/su_mcp.rb` — older version string, not referenced by anything, and not included in the `.rbz`. Edit the packaged one; the root copy is dead.
 
 ## Documentation Guidelines

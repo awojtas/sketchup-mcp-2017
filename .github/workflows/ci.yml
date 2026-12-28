@@ -67,5 +67,9 @@ jobs:
       - name: Argument validation tests
         run: python3 tests/test_client_args.py
 
+      # Also fails if PROTOCOL differs between the client and the extension.
+      - name: Compatibility check tests
+        run: python3 tests/test_compatibility.py
+
       - name: Byte-compile the scripts
         run: python3 -m compileall -q scripts src

@@ -171,6 +171,9 @@ parsed8 = line8 ? JSON.parse(line8) : nil
 check("successful tool call returned a response", !parsed8.nil?, line8.inspect)
 check("response is a result, not an error",
       parsed8 && parsed8["result"] && !parsed8["error"], parsed8.inspect)
+check("ping reports the protocol the client checks",
+      parsed8 && parsed8["result"]["structured"]["protocol"] == SU_MCP::Server::PROTOCOL,
+      parsed8.inspect)
 check("no NoMethodError leaked into the response",
       !(line8.to_s =~ /NoMethodError|undefined method/), line8.inspect)
 

@@ -27,6 +27,11 @@ logger = logging.getLogger("SketchupMCPServer")
 __version__ = "2.0.0"
 logger.info("SketchupMCP Server %s starting up", __version__)
 
+# Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
+# name, arguments, units or result change, so that mismatched halves refuse to
+# work together instead of building the wrong thing.
+PROTOCOL = 1
+
 
 # ───── Typed errors ───────────────────────────────────────────────────────
 class SketchupError(Exception):
@@ -43,6 +48,24 @@ class SketchupServerNotRunningError(SketchupError):
         )
         self.host = host
         self.port = port
+
+
+class SketchupIncompatibleError(SketchupError):
+    """The extension in SketchUp and this client don't belong together."""
+
+    def __init__(self, extension_protocol: Any, extension_version: Any):
+        newer = isinstance(extension_protocol, int) and extension_protocol > PROTOCOL
+        fix = (
+            "Update the sketchup-mcp client, then restart Claude."
+            if newer else
+            "Update the extension in SketchUp, restart SketchUp and start its server."
+        )
+        super().__init__(
+            f"The SketchUp extension (v{extension_version or 'unknown'}) and the "
+            f"sketchup-mcp client don't match, so nothing was run. {fix} "
+            "Install both from the same release: "
+            "https://github.com/awojtas/sketchup-mcp-2017#installation"
+        )
 
 
 class SketchupTransportError(SketchupError):
@@ -69,6 +92,7 @@ class SketchupConnection:
     port: int = SKETCHUP_PORT
     sock: Optional[socket.socket] = None
     buffer: bytes = b""
+    compatible: bool = False
     _next_id: int = 1
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -88,6 +112,7 @@ class SketchupConnection:
             self.sock.connect((self.host, self.port))
             self.sock.settimeout(None)
             self.buffer = b""
+            self.compatible = False
             logger.info("Connected to SketchUp at %s:%s", self.host, self.port)
         except ConnectionRefusedError as e:
             self.sock = None
@@ -108,6 +133,23 @@ class SketchupConnection:
     def _ensure_connected(self) -> None:
         if self.sock is None:
             self.connect()
+
+    def _check_compatible(self, timeout: float) -> None:
+        """Refuse an extension that doesn't speak this client's protocol.
+
+        Once per connection, as SketchUp can restart with another version.
+        """
+        if self.compatible:
+            return
+        assert self.sock is not None
+        ping = {"jsonrpc": "2.0", "id": "compatibility", "method": "tools/call",
+                "params": {"name": "ping", "arguments": {}}}
+        self.sock.sendall((json.dumps(ping) + "\n").encode("utf-8"))
+        reply = self._read_until_json(timeout)
+        info = (reply.get("result") or {}).get("structured") or {}
+        if info.get("protocol") != PROTOCOL:
+            raise SketchupIncompatibleError(info.get("protocol"), info.get("version"))
+        self.compatible = True
 
     # ───── Framing: read until a complete JSON object is in buffer ──────
     def _read_until_json(self, timeout: float) -> Dict[str, Any]:
@@ -234,6 +276,8 @@ class SketchupConnection:
             for attempt in range(MAX_RETRIES + 1):
                 try:
                     self._ensure_connected()
+                    if request["params"]["name"] != "ping":
+                        self._check_compatible(timeout)
                     wire = (json.dumps(request) + "\n").encode("utf-8")
                     logger.debug("→ %s (%d bytes, attempt %d)", method, len(wire), attempt + 1)
                     assert self.sock is not None
@@ -259,6 +303,8 @@ class SketchupConnection:
                     return response.get("result", {})
 
                 except SketchupServerNotRunningError:
+                    raise  # user-actionable, don't retry
+                except SketchupIncompatibleError:
                     raise  # user-actionable, don't retry
                 except SketchupRubyError:
                     raise  # application-level, don't retry
@@ -923,6 +969,9 @@ def _call(ctx: Context, tool: str, args: Optional[Dict[str, Any]] = None,
     except SketchupServerNotRunningError as e:
         logger.error(str(e))
         return json.dumps({"success": False, "error": str(e), "kind": "server_not_running"})
+    except SketchupIncompatibleError as e:
+        logger.error(str(e))
+        return json.dumps({"success": False, "error": str(e), "kind": "incompatible"})
     except SketchupRubyError as e:
         logger.error("Ruby error: %s", e)
         return json.dumps({"success": False, "error": str(e), "kind": "ruby_error",
