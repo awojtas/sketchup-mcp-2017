@@ -30,7 +30,7 @@ logger.info("SketchupMCP Server %s starting up", __version__)
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 2
+PROTOCOL = 3
 
 
 # ───── Typed errors ───────────────────────────────────────────────────────
@@ -415,19 +415,27 @@ def create_component(
     type: str = "cube",
     position: List[float] = None,
     dimensions: List[float] = None,
-    units: str = "cm"
+    units: str = "cm",
+    name: Optional[str] = None
 ) -> str:
-    """Create a primitive component in SketchUp.
+    """Create a primitive as a Group in SketchUp, in one undo step.
 
     Args:
         type:       "cube", "cylinder", "sphere" or "cone".
         position:   [x, y, z] of the base corner/centre, in CENTIMETRES.
-        dimensions: [x, y, z] extents, in CENTIMETRES.
+        dimensions: [x, y, z] extents, in CENTIMETRES, each greater than 0.
+                    A cylinder's or cone's x and y are its diameter and must
+                    be equal; a sphere's x, y and z must all be equal.
         units:      "cm" (default) or "in" to supply SketchUp internal units.
+        name:       optional name for the new group.
 
     Solids are built UPWARD from the given z. Lengths are centimetres unless
     units is "in" -- these were previously passed through as inches, so a
     requested 10cm cube came out 25.4cm with no error.
+
+    Round parts are 24-sided with softened facets, so they come out a little
+    under true volume: about 1.1% for a cylinder or cone. A part that doesn't come out solid is
+    refused and nothing is left behind.
     """
     try:
         logger.info(f"create_component called with type={type}, position={position}, dimensions={dimensions}, request_id={ctx.request_id}")
@@ -440,7 +448,8 @@ def create_component(
                 "type": type,
                 "position": position or [0,0,0],
                 "dimensions": dimensions or [1,1,1],
-                "units": units
+                "units": units,
+                **({"name": name} if name is not None else {})
             }
         }
         
@@ -809,7 +818,7 @@ def create_components(ctx: Context, items: List[Dict[str, Any]]) -> str:
         items: list of specs, each taking the same fields as create_component:
                {"type": "cube"|"cylinder"|"sphere"|"cone",
                 "position": [x, y, z], "dimensions": [x, y, z],
-                "units": "cm" (default) or "in"}
+                "units": "cm" (default) or "in", "name": optional}
 
     Every item is validated before anything is built, and the whole run is one
     abortable operation -- so a bad spec anywhere means NOTHING is created,
