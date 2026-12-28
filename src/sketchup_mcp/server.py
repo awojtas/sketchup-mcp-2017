@@ -28,7 +28,7 @@ logger = logging.getLogger("SketchupMCPServer")
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 11
+PROTOCOL = 12
 
 # Stamped from the release tag at install time, so it can't drift from it.
 try:
@@ -1372,15 +1372,21 @@ def cut_pocket(ctx: Context, id: int, points: List[List[float]], depth: float,
                 and lie on one face of the solid. Order around the outline.
         depth:  how far to cut in, in centimetres. Always positive -- the
                 inward direction is worked out from the geometry.
-        all_instances: the solid is one instance of a component and every
-                instance should be cut. The result then lists them in
-                instances_affected and instance_ids.
+        all_instances: the solid is one instance of a component, or sits
+                inside a component placed more than once, and every copy
+                should be cut. The result then gives the number of copies in
+                instances_affected, the solid's fellow instances in
+                instance_ids, and the repeated enclosing components in
+                shared_parents.
         make_unique: give this instance its own definition first, so only it
                 is cut. The result names the new definition in made_unique.
 
     A component's instances share one definition, so cutting one cuts them
     all. That is refused unless all_instances or make_unique says which was
     meant. A copied group is always made unique, as SketchUp does by hand.
+    A part inside a component placed more than once -- a door in a cabinet
+    placed twice -- is in every copy, and make_unique can't split the
+    enclosing component, so only all_instances lets that edit through.
 
     Unlike solid_op the solid keeps its entityID. Returns how much material was
     removed, and fails loudly if the cut removed nothing or left the solid

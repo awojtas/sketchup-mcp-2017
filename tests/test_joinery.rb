@@ -23,6 +23,7 @@ class Board
   end
 
   def definition; @definition ||= Struct.new(:name, :instances).new("Board", [self]); end
+  def parent; nil; end
 
   # A cut is a flat profile on one of the board's faces, pushed inward.
   def cut(points, depth)

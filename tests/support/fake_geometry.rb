@@ -142,6 +142,8 @@ class FakeGroup < Sketchup::Group
   end
   def entityID; object_id; end
   def definition; @definition ||= Struct.new(:name, :instances).new("Group", [self]); end
+  # At the top level of the model, inside no component.
+  def parent; nil; end
   def valid?; @parent.groups.include?(self); end
   def erase!; @parent.groups.delete(self); end
   def manifold?; !@entities.faces.empty? && @entities.edges.all? { |e| e.faces.length == 2 }; end

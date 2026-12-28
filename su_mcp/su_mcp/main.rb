@@ -40,7 +40,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 11
+    PROTOCOL = 12
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -2649,53 +2649,113 @@ module SU_MCP
       entity
     end
 
-    # What an edit to entity's geometry does about the other instances of its
-    # definition: nil when there are none, :make_unique to split entity off
-    # first, or every instance the edit will change.
+    # What an edit to entity's geometry does about its other copies: nil when
+    # there are none, otherwise a hash of
+    #   split:     make entity unique first
+    #   instances: the other instances of its definition the edit will change
+    #   parents:   enclosing definitions placed more than once
+    #   copies:    how many places in the model the edit shows up
     #
     # Every instance of a component shares its definition, so cutting one
     # cuts them all. Sometimes that is meant -- four identical legs -- but it
     # is the classic way to wreck a model by accident, so it is refused unless
     # the caller says which. A copied group is made unique, as SketchUp does
     # when one is edited by hand.
+    #
+    # The same goes for a part inside a component placed more than once: a
+    # door in a cabinet placed twice is in both. make_unique can't help there.
+    # The id names the door in the cabinet's definition, not in one placement
+    # of it, so there is no telling which cabinet to split off.
     def shared_edit_plan(entity, params, tool)
       instances = entity.definition.instances
-      return nil if instances.length < 2
-      return :make_unique if entity.is_a?(Sketchup::Group)
+      around = placements(entity.parent)
+      return nil if instances.length < 2 && around < 2
 
       all = params["all_instances"] == true
       unique = params["make_unique"] == true
       raise "#{tool}: pass all_instances or make_unique, not both" if all && unique
-      return :make_unique if unique
-      return instances.to_a if all
 
-      others = instances.reject { |i| i.equal?(entity) }.map { |i| "##{i.entityID}" }
-      listed = others.length > 10 ? others.first(10).join(", ") + " and #{others.length - 10} more" : others.join(", ")
-      raise "#{tool}: ##{entity.entityID} is one of #{instances.length} instances of " \
-            "'#{entity.definition.name}' (also #{listed}), so changing its geometry " \
-            "changes all of them. Pass make_unique: true to change only this one, " \
-            "or all_instances: true to change every one."
+      parents = repeated_parents(entity)
+      if around > 1 && !all
+        named = parents.map { |d|
+          "'#{d.name}' (#{listed_ids(d.instances)})"
+        }.join(", ")
+        raise "#{tool}: ##{entity.entityID} sits inside #{named}, so it is in " \
+              "#{placements(entity.definition)} places in the model and changing " \
+              "its geometry changes every one. " +
+              (unique ? "make_unique splits off only the part, not the component around it. " : "") +
+              "Pass all_instances: true to change every one, or to change one, " \
+              "make that copy of the enclosing component unique first and edit " \
+              "the part inside it, which then has a new id."
+      end
+
+      split = instances.length > 1 && (unique || entity.is_a?(Sketchup::Group))
+      if instances.length > 1 && !split && !all
+        others = instances.reject { |i| i.equal?(entity) }
+        raise "#{tool}: ##{entity.entityID} is one of #{instances.length} instances of " \
+              "'#{entity.definition.name}' (also #{listed_ids(others)}), so changing its geometry " \
+              "changes all of them. Pass make_unique: true to change only this one, " \
+              "or all_instances: true to change every one."
+      end
+
+      { split: split,
+        instances: split || instances.length < 2 ? nil : instances.to_a,
+        parents: parents,
+        copies: split ? around : placements(entity.definition) }
+    end
+
+    # How many places a definition's contents show up in the model: once per
+    # placement of each of its instances. The model itself is placed once.
+    def placements(container)
+      return 1 unless container.is_a?(Sketchup::ComponentDefinition)
+      container.instances.inject(0) { |sum, i| sum + placements(i.parent) }
+    end
+
+    # Every definition entity sits inside, at any depth, that has more than
+    # one instance. Nearest first.
+    def repeated_parents(entity)
+      found = []
+      queue = [entity.parent]
+      until queue.empty?
+        container = queue.shift
+        next unless container.is_a?(Sketchup::ComponentDefinition)
+        next if found.any? { |d| d.equal?(container) }
+        found << container
+        queue.concat(container.instances.map(&:parent))
+      end
+      found.select { |d| d.instances.length > 1 }
+    end
+
+    def listed_ids(entities)
+      ids = entities.map { |e| "##{e.entityID}" }
+      ids.length > 10 ? ids.first(10).join(", ") + " and #{ids.length - 10} more" : ids.join(", ")
     end
 
     # Run inside the edit's operation, so a failed edit takes it back too.
-    # Returns the plan as carried out: nil once an earlier split has left
-    # entity the only instance.
+    # Returns the plan as carried out: an earlier split may already have
+    # left entity the only instance.
     def apply_shared_edit_plan(entity, plan)
-      return plan unless plan == :make_unique
-      return nil if entity.definition.instances.length < 2
+      return plan unless plan && plan[:split]
+      return plan.merge(split: false) if entity.definition.instances.length < 2
       entity.make_unique
       plan
     end
 
     # Said in the result whenever the edit reached past entity, or split it off.
     def shared_edit_result(entity, plan)
-      if plan.is_a?(Array)
-        { instances_affected: plan.length, instance_ids: plan.map(&:entityID) }
-      elsif plan == :make_unique && entity.is_a?(Sketchup::ComponentInstance)
-        { made_unique: entity.definition.name }
-      else
-        {}
+      return {} unless plan
+      result = {}
+      result[:instances_affected] = plan[:copies] if plan[:copies] > 1
+      result[:instance_ids] = plan[:instances].map(&:entityID) if plan[:instances]
+      unless plan[:parents].empty?
+        result[:shared_parents] = plan[:parents].map { |d|
+          { definition: d.name, instance_ids: d.instances.map(&:entityID) }
+        }
       end
+      if plan[:split] && entity.is_a?(Sketchup::ComponentInstance)
+        result[:made_unique] = entity.definition.name
+      end
+      result
     end
 
     # Enough to tell whether an operation did what the caller intended.
