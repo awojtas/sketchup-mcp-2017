@@ -139,5 +139,8 @@ jobs:
       - name: Resend tests
         run: python3 tests/test_resend.py
 
+      - name: Camera matching tests
+        run: python3 tests/test_match_camera.py
+
       - name: Byte-compile the scripts
         run: python3 -m compileall -q scripts src
