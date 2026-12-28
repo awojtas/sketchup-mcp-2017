@@ -28,7 +28,7 @@ logger = logging.getLogger("SketchupMCPServer")
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 9
+PROTOCOL = 10
 
 # Stamped from the release tag at install time, so it can't drift from it.
 try:
@@ -436,10 +436,11 @@ def create_component(
         name:       optional name for the new group.
         component:  make the part a component instead of a group, with a
                     definition called name (required). For repeated parts --
-                    legs, slats, shelves -- make one, then array_copy it: the
-                    copies share the definition, so a cut, chamfer or joint
-                    made on one is made on all of them -- pass all_instances
-                    to mean that, or make_unique to cut one. set_material colours
+                    legs, slats, shelves -- make one, then array_copy or
+                    place_instance it: the copies share the definition, so a
+                    cut, chamfer or joint made on one is made on all of them
+                    -- pass all_instances to mean that, or make_unique to cut
+                    one. set_material colours
                     one instance only. Refused if the name is already a
                     definition's.
 
@@ -850,6 +851,48 @@ def array_copy(ctx: Context, id: int, count: int, offset: List[float],
                  {"id": id, "count": count, "offset": offset,
                   "unglue": unglue},
                  timeout=LONG_TIMEOUT)
+
+
+@mcp.tool()
+def place_instance(ctx: Context, definition: str, position: List[float],
+                   rotation: List[float] = None, mirror: Optional[str] = None,
+                   name: Optional[str] = None) -> str:
+    """Place another instance of an existing component definition.
+
+    For parts placed one by one rather than stepped along a line: a leg at
+    each corner of a frame, a handed part mirrored to the other side, a rail
+    turned 90 degrees. The new instance shares the definition, so a cut,
+    chamfer or joint made on one is made on all of them -- pass all_instances
+    to mean that, or make_unique to cut one.
+
+    Args:
+        definition: name or GUID of the definition, as list_definitions
+                    reports it. Make one with create_component's component
+                    flag.
+        position:   [x, y, z] in CENTIMETRES where the instance's origin lands,
+                    the position_cm that measure reports. create_component puts
+                    a part's origin at its base corner.
+        rotation:   [rx, ry, rz] in degrees, about X, then Y, then Z, through
+                    that origin. Turning a part about its corner swings it
+                    away from position: a 90 degree turn about Z puts a part
+                    that ran along +X along +Y.
+        mirror:     "x", "y" or "z": flip the part along its own axis, about
+                    its origin, before rotating. Unturned, a part mirrored
+                    along x runs from position towards -X, so position is its
+                    far side.
+        name:       optional name for the instance.
+
+    Returns the new instance as measure reports it, plus manifold and
+    volume_cm3. It takes no material; set_material colours it.
+    """
+    args: Dict[str, Any] = {"definition": definition, "position": position}
+    if rotation is not None:
+        args["rotation"] = rotation
+    if mirror is not None:
+        args["mirror"] = mirror
+    if name is not None:
+        args["name"] = name
+    return _call(ctx, "place_instance", args)
 
 
 @mcp.tool()

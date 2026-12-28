@@ -40,7 +40,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 9
+    PROTOCOL = 10
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -527,6 +527,8 @@ module SU_MCP
           create_components(args)
         when "array_copy"
           array_copy(args)
+        when "place_instance"
+          place_instance(args)
         when "check_model"
           check_model(args)
         when "eval_ruby"
@@ -1405,6 +1407,94 @@ module SU_MCP
       end
     end
 
+    # Place one more instance of an existing definition -- a leg at each
+    # corner of a frame, a handed part mirrored to the other side, a rail
+    # turned 90 degrees. array_copy can only step along a vector.
+    #
+    # The instance's origin lands at position, the same point measure reports
+    # as position_cm. The part is mirrored first, in its own axes, then rotated
+    # about X, Y and Z in that order, about world axes through that origin.
+    def place_instance(params)
+      model = Sketchup.active_model
+      raise "No active model" unless model
+
+      reject_unknown_params!(params, %w[definition position rotation mirror name], "place_instance")
+
+      key = params["definition"]
+      unless key.is_a?(String) && !key.strip.empty?
+        raise "definition must be the name or GUID of a component definition, " \
+              "as list_definitions reports it, got #{key.inspect}"
+      end
+      definition = model.definitions[key]
+      if definition.nil? || definition.group? || definition.image?
+        raise "No component definition named '#{key}'. list_definitions shows " \
+              "the names; a group's definition can't be placed -- make the part " \
+              "with create_component's component flag instead."
+      end
+
+      pos = params["position"]
+      unless pos.is_a?(Array) && pos.length == 3 && pos.all? { |v| v.is_a?(Numeric) && v.to_f.finite? }
+        raise "position must be [x, y, z] in cm, got #{pos.inspect}"
+      end
+      rot = params["rotation"] || [0, 0, 0]
+      unless rot.is_a?(Array) && rot.length == 3 && rot.all? { |v| v.is_a?(Numeric) && v.to_f.finite? }
+        raise "rotation must be [rx, ry, rz] in degrees, got #{rot.inspect}"
+      end
+      mirror = params["mirror"]
+      unless mirror.nil? || AXIS_NAMES.include?(mirror)
+        raise "mirror must be one of #{AXIS_NAMES.join(', ')}, the part's own axis " \
+              "to flip along, got #{mirror.inspect}"
+      end
+      name = params["name"]
+      unless name.nil? || name.is_a?(String)
+        raise "name must be a string, got #{name.inspect}"
+      end
+
+      # Placing a part inside itself, while one of its instances is open for
+      # editing, would make the definition contain itself.
+      if model.active_path && model.active_path.any? { |editing| editing.definition == definition }
+        raise "'#{definition.name}' is open for editing, so an instance of it " \
+              "can't be placed inside it. Close the component first."
+      end
+
+      origin = Geom::Point3d.new(0, 0, 0)
+      transform = Geom::Transformation.translation(
+        Geom::Vector3d.new(pos[0].to_f / 2.54, pos[1].to_f / 2.54, pos[2].to_f / 2.54))
+      [[2, Geom::Vector3d.new(0, 0, 1)], [1, Geom::Vector3d.new(0, 1, 0)],
+       [0, Geom::Vector3d.new(1, 0, 0)]].each do |axis, vector|
+        next if rot[axis] == 0
+        transform = transform * Geom::Transformation.rotation(origin, vector, rot[axis].to_f * Math::PI / 180)
+      end
+      if mirror
+        flip = [1, 1, 1]
+        flip[AXIS_NAMES.index(mirror)] = -1
+        transform = transform * Geom::Transformation.scaling(origin, flip[0], flip[1], flip[2])
+      end
+
+      own = nil
+      committed = false
+      instance = nil
+      begin
+        own = begin_operation(model, "MCP place_instance")
+        instance = model.active_entities.add_instance(definition, transform)
+        raise "SketchUp did not place the instance" unless instance && instance.valid?
+        instance.name = name if name
+        model.commit_operation if own
+        committed = true
+        { id: instance.entityID, success: true, result: after_state(instance) }
+      ensure
+        unless committed
+          # Not discard_part: it empties a definition left with no instances,
+          # and this one may have had none before -- its geometry is the user's.
+          if own == false
+            instance.erase! if instance && instance.valid?
+          else
+            fail_operation(model, own, "place_instance")
+          end
+        end
+      end
+    end
+
     # Create several primitives in one call and one undo step.
     #
     # A model is rarely one box. Building a run of parts a call at a time
@@ -1714,8 +1804,8 @@ module SU_MCP
         # make the caller pick a new name for a part that was never made.
         return existing if existing.count_instances == 0 && existing.entities.length == 0
         raise "A component definition named '#{name}' already exists. To add " \
-              "another of that part, array_copy one of its instances; for a " \
-              "different part, use a different name."
+              "another of that part, place_instance it, or array_copy one of " \
+              "its instances; for a different part, use a different name."
       end
       model.definitions.add(name)
     end
