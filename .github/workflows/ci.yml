@@ -50,6 +50,9 @@ jobs:
       - name: Inspection tool tests
         run: ruby tests/test_inspection.rb
 
+      - name: Cut list and compare_skp tests
+        run: ruby tests/test_cut_list.rb
+
       # Catches a malformed archive layout before a tag does. SketchUp needs
       # the loader, main.rb and extension.json at the archive root; nesting
       # them one level deeper installs silently and then does nothing.

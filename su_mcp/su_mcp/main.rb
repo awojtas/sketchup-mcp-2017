@@ -542,6 +542,10 @@ module SU_MCP
           list_definitions(args)
         when "list_instances"
           list_instances(args)
+        when "cut_list"
+          cut_list(args)
+        when "compare_skp"
+          compare_skp(args)
         when "select"
           select_entities(args)
         when "units_info"
@@ -3181,6 +3185,284 @@ module SU_MCP
           cm_per_inch: (1.0 / 1.cm.to_f),
           model_title: model.title,
           model_path: model.path
+        }
+      }
+    end
+
+    # ──────────────────────────────────────────────────────────────────
+    # Cut list, and checking a build against a saved .skp
+    # ──────────────────────────────────────────────────────────────────
+    #
+    # A part is a group or component instance with faces of its own. One that
+    # holds only other containers is an assembly, walked through rather than
+    # listed. A part's own sub-containers -- hardware in a board -- are parts too.
+
+    # Units per inch, and the decimal places a row is rounded to.
+    CUT_LIST_UNITS = { "mm" => [25.4, 1], "cm" => [2.54, 2], "in" => [1.0, 3] }.freeze
+
+    def container_entities(e)
+      e.is_a?(Sketchup::Group) ? e.entities : e.definition.entities
+    end
+
+    # The entities a cut list walks, and the transform of the context holding
+    # them. find_entity_by_id gives a container but not the path to it, so an
+    # id is found by walking down from the model.
+    def cut_list_scope(model, container_id)
+      return [model.entities, Geom::Transformation.new] if container_id.nil?
+
+      id = container_id.to_i
+      search = lambda do |entities, transform|
+        entities.each do |e|
+          next unless e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)
+          return [[e], transform] if e.entityID == id
+          found = search.call(container_entities(e), transform * e.transformation)
+          return found if found
+        end
+        nil
+      end
+      search.call(model.entities, Geom::Transformation.new) or
+        raise "No group or component with id=#{container_id} in the model"
+    end
+
+    # Every part under `entities`, with what was walked to find them. Faces
+    # inside a component are counted once per instance, as they are built.
+    def survey(entities, transform)
+      out = { :parts => [], :groups => 0, :instances => 0, :faces => 0,
+              :loose_faces => 0, :bounds => Geom::BoundingBox.new }
+      walk = lambda do |ents, t, material, top|
+        ents.each do |e|
+          if e.is_a?(Sketchup::Face)
+            out[:faces] += 1
+            out[:loose_faces] += 1 if top
+            e.vertices.each { |v| out[:bounds].add(v.position.transform(t)) }
+          elsif e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)
+            out[e.is_a?(Sketchup::Group) ? :groups : :instances] += 1
+            world = t * e.transformation
+            painted = e.material || material
+            inner = container_entities(e)
+            faces = inner.grep(Sketchup::Face)
+            unless faces.empty?
+              out[:parts] << { :entity => e, :faces => faces, :transform => world, :material => painted }
+            end
+            walk.call(inner, world, painted, false)
+          end
+        end
+      end
+      walk.call(entities, transform, nil, true)
+      out
+    end
+
+    # In "part" axes a rotated board still reads as its own length, width and
+    # thickness; "world" measures it as it sits, which a rotation inflates.
+    def part_size_inches(part, axes)
+      t = part[:transform]
+      bb = Geom::BoundingBox.new
+      if axes == "world"
+        part[:faces].each { |f| f.vertices.each { |v| bb.add(v.position.transform(t)) } }
+        return [bb.width, bb.height, bb.depth].map { |v| v.to_f }
+      end
+      part[:faces].each { |f| bb.add(f.bounds) }
+      # BoundingBox#height is Y and #depth is Z.
+      scale = [X_AXIS, Y_AXIS, Z_AXIS].map { |a| a.transform(t).length.to_f }
+      [bb.width.to_f * scale[0], bb.height.to_f * scale[1], bb.depth.to_f * scale[2]]
+    end
+
+    # `renamed` maps a definition's entityID to the name to report instead.
+    def part_name(e, renamed = {})
+      name = e.name.to_s
+      if name.empty? && e.is_a?(Sketchup::ComponentInstance)
+        name = renamed[e.definition.entityID] || e.definition.name.to_s
+      end
+      name
+    end
+
+    # A face's own paint wins over the container's, as SketchUp draws it.
+    def part_material(part)
+      names = part[:faces].map { |f| m = f.material || part[:material]; m && m.display_name }.compact.uniq
+      names.length > 1 ? "mixed" : names.first
+    end
+
+    def cut_list_number(v)
+      v == v.round ? v.round.to_s : v.to_s
+    end
+
+    # Parts grouped by name, material and size, dimensions largest first.
+    def cut_list_rows(parts, axes, units, renamed = {})
+      per_inch, places = CUT_LIST_UNITS[units]
+      rows = {}
+      parts.each do |part|
+        dims = part_size_inches(part, axes).map { |v| (v * per_inch).round(places) }.sort.reverse
+        name = part_name(part[:entity], renamed)
+        material = part_material(part)
+        row = rows[[name, dims, material]] ||= {
+          :quantity => 0, :name => name, :length => dims[0], :width => dims[1],
+          :thickness => dims[2], :material => material, :ids => []
+        }
+        row[:quantity] += 1
+        row[:ids] << part[:entity].entityID
+      end
+      rows.values.each do |r|
+        size = [r[:length], r[:width], r[:thickness]].map { |v| cut_list_number(v) }.join(" × ")
+        r[:label] = "#{r[:quantity]} × #{r[:name].empty? ? '(unnamed)' : r[:name]}: #{size} #{units}"
+        r[:label] += " (#{r[:material]})" if r[:material]
+      end
+      rows.values.sort_by { |r| [r[:name], -r[:length], -r[:width], -r[:thickness], r[:material].to_s] }
+    end
+
+    # cut_list({ "container_id": 123, "units": "mm", "axes": "part" })
+    def cut_list(params)
+      params ||= {}
+      reject_unknown_params!(params, %w[container_id units axes], "cut_list")
+      model = Sketchup.active_model
+      raise "No active model" unless model
+
+      units = (params["units"] || "mm").to_s.downcase
+      raise "cut_list: units must be one of #{CUT_LIST_UNITS.keys.join(', ')}" unless CUT_LIST_UNITS.key?(units)
+      axes = (params["axes"] || "part").to_s.downcase
+      raise "cut_list: axes must be part or world" unless %w[part world].include?(axes)
+
+      entities, transform = cut_list_scope(model, params["container_id"])
+      found = survey(entities, transform)
+      rows = cut_list_rows(found[:parts], axes, units)
+      {
+        success: true,
+        result: {
+          units: units, axes: axes, part_count: found[:parts].length,
+          rows: rows, loose_faces: found[:loose_faces]
+        }
+      }
+    end
+
+    # Drop what definitions.load brought in, and nothing else. DefinitionList
+    # #remove doesn't exist on 2017 and purge_unused takes every unused
+    # definition, so the user's unused ones are held by a temporary instance
+    # meanwhile (docs/sketchup-make-2017.md).
+    def remove_loaded(model, kept_definitions, kept_materials, kept_layers)
+      defs = model.definitions
+      added = defs.reject { |d| kept_definitions.include?(d.entityID) }
+      unless added.empty?
+        holders = defs.select do |d|
+          kept_definitions.include?(d.entityID) && d.count_instances == 0 && !d.group? && !d.image?
+        end.map { |d| model.entities.add_instance(d, Geom::Transformation.new) }
+        # One purge can leave definitions that were used only inside another
+        # it removed.
+        loop do
+          before = defs.length
+          defs.purge_unused
+          break if defs.length == before
+        end
+        holders.each { |h| h.erase! if h.valid? }
+      end
+
+      materials = model.materials.reject { |m| kept_materials.include?(m.name) }
+      materials.each { |m| model.materials.remove(m) }
+      layers = model.layers.reject { |l| kept_layers.include?(l.name) }
+      layers.each { |l| model.layers.remove(l) } if model.layers.respond_to?(:remove)
+
+      left = added.select { |d| d.valid? }
+      {
+        definitions_removed: added.length - left.length,
+        materials_removed: materials.length,
+        layers_removed: model.layers.respond_to?(:remove) ? layers.length : 0,
+        left_in_model: left.map { |d| d.name }
+      }
+    end
+
+    def bounds_mm(bb)
+      return nil if bb.empty?
+      { min: bb.min.to_a.map { |v| (v.to_f * 25.4).round(1) },
+        max: bb.max.to_a.map { |v| (v.to_f * 25.4).round(1) } }
+    end
+
+    # compare_skp({ "path": "C:/builds/bench.skp", "container_id": 123 })
+    def compare_skp(params)
+      params ||= {}
+      reject_unknown_params!(params, %w[path container_id], "compare_skp")
+      model = Sketchup.active_model
+      raise "No active model" unless model
+
+      path = params["path"].to_s
+      raise "compare_skp: path is required" if path.empty?
+      path = File.expand_path(path)
+      raise "compare_skp: no file at #{path}" unless File.file?(path)
+      raise "compare_skp: #{path} is not a .skp file" unless File.extname(path).downcase == ".skp"
+
+      entities, transform = cut_list_scope(model, params["container_id"])
+      here = survey(entities, transform)
+      here_rows = cut_list_rows(here[:parts], "part", "mm")
+
+      kept_definitions = model.definitions.map { |d| d.entityID }
+      kept_materials = model.materials.map { |m| m.name }
+      kept_layers = model.layers.map { |l| l.name }
+      there = nil
+      there_rows = nil
+      cleanup = nil
+      model.start_operation("MCP compare_skp", true)
+      begin
+        loaded = model.definitions.load(path)
+        raise "compare_skp: SketchUp could not read #{path}. A file saved by a SketchUp newer than 2017 must be saved back to 2017 format first." unless loaded
+        # load hands back a definition already in the model rather than reading
+        # the file again, and that one may no longer match what is on disk.
+        if kept_definitions.include?(loaded.entityID)
+          raise "compare_skp: #{path} is already in this model as definition " \
+                "\"#{loaded.name}\", so SketchUp won't read it again and the " \
+                "file's current contents can't be compared. Purge or rename that " \
+                "definition first."
+        end
+        # A loaded definition named like one already here arrives as "Leg#1".
+        # Report it under the file's own name, or every component would differ.
+        kept_names = model.definitions.select { |d| kept_definitions.include?(d.entityID) }.map { |d| d.name }
+        renamed = {}
+        model.definitions.each do |d|
+          next if kept_definitions.include?(d.entityID)
+          base = d.name[/\A(.+)#\d+\z/, 1]
+          renamed[d.entityID] = base if base && kept_names.include?(base)
+        end
+        # Measured before cleanup, which deletes what they were read from.
+        there = survey(loaded.entities, Geom::Transformation.new)
+        there_rows = cut_list_rows(there[:parts], "part", "mm", renamed)
+      ensure
+        begin
+          cleanup = remove_loaded(model, kept_definitions, kept_materials, kept_layers)
+        ensure
+          model.commit_operation
+        end
+      end
+
+      counts = {}
+      [:groups, :instances, :faces].each do |k|
+        counts[k] = { model: here[k], file: there[k] } if here[k] != there[k]
+      end
+      here_bounds = bounds_mm(here[:bounds])
+      there_bounds = bounds_mm(there[:bounds])
+
+      key = lambda { |r| [r[:name], r[:length], r[:width], r[:thickness], r[:material]] }
+      theirs = {}
+      there_rows.each { |r| theirs[key.call(r)] = r }
+      ours = {}
+      here_rows.each { |r| ours[key.call(r)] = r }
+      only_in_model = here_rows.reject { |r| theirs.key?(key.call(r)) }
+      only_in_file = there_rows.reject { |r| ours.key?(key.call(r)) }.map { |r| r.reject { |k, _v| k == :ids } }
+      quantity_differs = here_rows.select do |r|
+        theirs.key?(key.call(r)) && theirs[key.call(r)][:quantity] != r[:quantity]
+      end.map do |r|
+        { label: r[:label], model_quantity: r[:quantity],
+          file_quantity: theirs[key.call(r)][:quantity], ids: r[:ids] }
+      end
+
+      match = counts.empty? && here_bounds == there_bounds && only_in_model.empty? &&
+              only_in_file.empty? && quantity_differs.empty?
+      {
+        success: true,
+        result: {
+          match: match,
+          path: path,
+          part_count: { model: here[:parts].length, file: there[:parts].length },
+          count_differences: counts,
+          bounds_mm: { model: here_bounds, file: there_bounds, same: here_bounds == there_bounds },
+          parts: { only_in_model: only_in_model, only_in_file: only_in_file,
+                   quantity_differs: quantity_differs },
+          cleanup: cleanup
         }
       }
     end
