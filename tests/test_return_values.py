@@ -91,6 +91,19 @@ def main():
         check(f"{tool.__name__}: off by default, on when asked",
               "verbose" not in sent[0] and sent[1].get("verbose") is True, repr(sent))
 
+    print("\ndowel plugs reach the extension only when asked for")
+    sent = []
+    conn = FakeConnection({})
+    conn.send_command = lambda **kw: sent.append(kw["params"]["arguments"]) or {"structured": {}}
+    server.get_sketchup_connection = lambda: conn
+    dowels = {"board1_id": 1, "board2_id": 2, "count": 3, "diameter": 0.8, "depth_into_second": 3}
+    server.create_dowel_joint(SimpleNamespace(request_id=1), **dowels)
+    server.create_dowel_joint(SimpleNamespace(request_id=1), plug_diameter=1.0, plug_depth=0.5, **dowels)
+    check("create_dowel_joint: no plugs by default",
+          "plug_diameter" not in sent[0] and "plug_depth" not in sent[0], repr(sent))
+    check("create_dowel_joint: plug sizes sent as given",
+          sent[1].get("plug_diameter") == 1.0 and sent[1].get("plug_depth") == 0.5, repr(sent))
+
     print("\nexport_scene returns the payload once, and a failure as one")
     sent = {}
 

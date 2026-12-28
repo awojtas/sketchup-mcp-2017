@@ -159,8 +159,8 @@ class << $server
     board.cut(points, depth)
   end
   def solid_stats(e); { :manifold => true, :volume_cm3 => e.volume }; end
-  def dowel_definition(_model, diameter, length)
-    DowelDef.new("Dowel #{diameter}x#{length}", diameter / 2.0, length)
+  def dowel_definition(_model, diameter, length, kind = "Dowel")
+    DowelDef.new("#{kind} #{diameter}x#{length}", diameter / 2.0, length)
   end
   def add_dowel(entities, definition, origin, axis, across, side)
     origin = origin.dup
@@ -200,8 +200,10 @@ def works(label, board1, board2, options = {})
   end
   check("#{label}: every point is in exactly one board or dowel", wrong.zero?, "#{wrong} of #{steps**3} are not")
   count = (options["count"] || BASE["count"])
+  # A plug is placed, and its counterbore cut into board1, for each dowel.
+  each = options["plug_diameter"] ? 2 : 1
   check("#{label}: #{count} dowels, each through both boards' holes",
-        $placed.length == count && a.cuts.length == count && b.cuts.length == count,
+        $placed.length == count * each && a.cuts.length == count * each && b.cuts.length == count,
         [$placed.length, a.cuts.length, b.cuts.length].inspect)
   check("#{label}: committed", $model.operations.last == [:commit], $model.operations.last.inspect)
   [a, b, result]
@@ -253,6 +255,25 @@ _, _, result = works("blind, default depth from depth_into_second", [[0, 0, 0], 
 check("defaults to depth_into_second when that is shallower", result && result[:depth_into_first_cm] == 2.0,
       result.inspect)
 
+puts "\nplugs over blind dowels"
+PLUGS = { "plug_diameter" => 1.0, "plug_depth" => 0.5 }.freeze
+_, _, result = works("three plugged dowels", front, side, PLUGS)
+if result
+  plugs = $placed.last(3)
+  check("the plugs are flush with board1's outer face",
+        plugs.all? { |d| d.low.abs < 1e-9 && (d.high - 0.5).abs < 1e-9 }, plugs.map { |d| [d.low, d.high] }.inspect)
+  check("each plug is centred over its dowel",
+        plugs.zip($placed.first(3)).all? { |p, d| [0, 2].all? { |i| ((p.min[i] + p.max[i]) - (d.min[i] + d.max[i])).abs < 1e-9 } },
+        plugs.map(&:min).inspect)
+  check("the dowels stay blind, below the plugs", $placed.first(3).all? { |d| d.low > 0.5 }, $placed.map(&:low).inspect)
+  check("the result lists the plugs",
+        result[:plugs] && result[:plugs][:definition] == "Dowel plug 1.0x0.5" && result[:plugs][:diameter_cm] == 1.0 &&
+          result[:plugs][:depth_cm] == 0.5 && result[:plugs][:ids] == plugs.map(&:entityID),
+        result[:plugs].inspect)
+end
+_, _, result = works("unplugged", front, side)
+check("no plugs unless asked", result && !result.key?(:plugs), result.inspect)
+
 puts "\nevery axis, both sides, both spacing directions"
 (0..2).each do |axis|
   [1, -1].each do |toward|
@@ -271,6 +292,7 @@ puts "\nevery axis, both sides, both spacing directions"
       label = "board2 #{toward > 0 ? 'above' : 'below'} on #{%w[x y z][axis]}, spaced along #{%w[x y z][across]}"
       works("#{label}, through", b1, b2, "through_first" => true, "across" => %w[x y z][across])
       works("#{label}, blind", b1, b2, "across" => %w[x y z][across])
+      works("#{label}, plugged", b1, b2, PLUGS.merge("across" => %w[x y z][across]))
     end
   end
 end
@@ -301,6 +323,13 @@ refused("no diameter", front, side, { "diameter" => nil }, /diameter is required
 refused("a negative depth", front, side, { "depth_into_second" => -1 }, /greater than 0/)
 refused("spaced along the dowels", front, side, { "across" => "y" }, /across cannot be y/)
 refused("an unknown argument", front, side, { "plugs" => true }, /unknown argument\(s\): plugs/)
+refused("plugs over through-dowels", front, side, PLUGS.merge("through_first" => true), /through_first/)
+refused("a plug with no depth", front, side, { "plug_diameter" => 1.0 }, /plug_depth/)
+refused("a plug depth with no diameter", front, side, { "plug_depth" => 0.5 }, /plug_diameter/)
+refused("a plug no wider than its dowel", front, side, PLUGS.merge("plug_diameter" => 0.8), /wider than the dowel/)
+refused("a counterbore meeting the dowel hole", front, side, PLUGS.merge("depth_into_first" => 1.5), /meet/)
+refused("a plug wider than the joint", front, side, PLUGS.merge("plug_diameter" => 2.0), /does not fit/)
+refused("plugs too close together", front, side, PLUGS.merge("count" => 10, "plug_diameter" => 1.5), /side by side/)
 
 # Holes in a shared board go into every copy, dowels only into this joint.
 shared_board = Board.new(1, *front)
@@ -354,6 +383,13 @@ begin
   check("a different part under a dowel's name is refused", false, "it was reused")
 rescue StandardError => e
   check("a different part under a dowel's name is refused", e.message.include?("Rename it first"), e.message)
+end
+
+begin
+  real.send(:dowel_definition, Struct.new(:definitions).new(Defs.new({})), 1.0, 0.5, "Dowel plug")
+  check("plugs get their own definition", false, "nothing was added")
+rescue StandardError => e
+  check("plugs get their own definition", e.message == "added Dowel plug 10x5mm", e.message)
 end
 
 puts "\n#{$failures.zero? ? 'ALL TESTS PASSED' : "#{$failures} FAILURE(S)"}"
