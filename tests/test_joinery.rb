@@ -152,5 +152,47 @@ refused("boards that never touch", FINGER, [[0, 0, 0], [10, 10, 2]], [[40, 0, 0]
 refused("one inside the other", FINGER, [[0, 0, 0], [40, 10, 2]], [[10, 0, 0], [10, 10, 2]])
 refused("two rails crossing", MORTISE, [[0, 0, 0], [40, 4, 4]], [[18, -18, 0], [4, 40, 4]])
 
+# A profile drawn the opposite way round to its face, and sharing an edge with
+# it, does not split the face in SketchUp. Both orders must come out matching.
+class Point
+  attr_reader :x, :y, :z
+  def initialize(x, y, z); @x, @y, @z = x, y, z; end
+  def distance_to_plane(plane); [x, y, z][plane[0]] - plane[1]; end
+end
+module Geom
+  Vector3d = Struct.new(:x, :y, :z) do
+    def %(other); x * other.x + y * other.y + z * other.z; end
+  end
+end
+module Sketchup
+  Face = Struct.new(:plane, :normal)
+end
+class FaceList < Array
+  def add_face(points); points; end
+end
+
+puts "\nprofiles run the same way round as their face"
+(0..2).each do |axis|
+  u, v = [0, 1, 2] - [axis]
+  [[0, -1], [10, 1]].each do |plane, out|
+    normal = [0, 0, 0]
+    normal[axis] = out
+    face = Sketchup::Face.new([axis, plane], Geom::Vector3d.new(*normal))
+    loop1 = [[0, 3], [3, 3], [3, 7], [0, 7]].map do |cu, cv|
+      c = [0, 0, 0]
+      c[axis], c[u], c[v] = plane, cu, cv
+      Point.new(*c)
+    end
+    [loop1, loop1.reverse].each_with_index do |points, i|
+      drawn = $server.send(:draw_profile, FaceList.new([face]), points)
+      p, q, r = drawn
+      a = [q.x - p.x, q.y - p.y, q.z - p.z]
+      b = [r.x - q.x, r.y - q.y, r.z - q.z]
+      cross = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+      check("#{%w[x y z][axis]}=#{plane}, order #{i + 1}", cross[axis] * out > 0, cross.inspect)
+    end
+  end
+end
+
 puts "\n#{$failures.zero? ? 'ALL TESTS PASSED' : "#{$failures} FAILURE(S)"}"
 exit($failures.zero? ? 0 : 1)

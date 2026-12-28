@@ -22,6 +22,7 @@ MCP Server > Start Server). Connects as an ordinary second client.
 """
 
 import json
+import math
 import socket
 import sys
 
@@ -222,6 +223,22 @@ def main():
                {"_ids": ["tail_id", "pin_id"], "tails": 2, "angle": 11.309932},
                [20.8, 19.2], overlap_cm3=40.0)
 
+    print("dovetail, boards on edge")
+    # 1.9 cm boards, 14 cm wide, 2 tails at 10 deg: the splay is 1.9 tan(10).
+    # The cuts go in from the side here, not from the top as above.
+    splay = 1.9 * math.tan(math.radians(10))
+    tail_waste = 1.9 * 1.9 * (3 * 2.8 - 2 * splay)
+    joint_case(c, "dovetail on edge", "create_dovetail",
+               [(0, 40, 0, 30, 1.9, 14), (28.1, 40, 0, 30, 1.9, 14)],
+               {"_ids": ["tail_id", "pin_id"]},
+               [tail_waste, 50.54 - tail_waste], overlap_cm3=50.54)
+
+    print("dovetail, box corner")
+    joint_case(c, "corner dovetail", "create_dovetail",
+               [(0, 0, 0, 30, 1.9, 14), (28.1, 0, 0, 1.9, 20, 14)],
+               {"_ids": ["tail_id", "pin_id"]},
+               [tail_waste, 50.54 - tail_waste], overlap_cm3=50.54)
+
     print("box corner, finger")
     # 1.9 cm boards, 14 cm wide, 7 fingers of 2 cm: 7.22 cm3 a finger.
     corner = [(0, 0, 0, 30, 1.9, 14), (28.1, 0, 0, 1.9, 20, 14)]
@@ -273,6 +290,24 @@ def main():
               near(before - after if after else None, 30.0), f"{before} -> {after}")
     finally:
         erase(c, [eid])
+
+    # The order the points are listed in must not matter, even for a notch
+    # that shares an edge with the face.
+    notch = [[0, 3, 10], [3, 3, 10], [3, 7, 10], [0, 7, 10]]
+    for label, points in (("one way", notch), ("the other way", notch[::-1])):
+        eid = board(c, 0, 0, 0, 10, 10, 10)
+        try:
+            before = volume(c, eid)
+            try:
+                c.call("cut_pocket", {"id": eid, "points": points, "depth": 2.0})
+            except Failure as e:
+                check(f"cut_pocket: notch listed {label}", False, str(e)[:160])
+                continue
+            after = volume(c, eid)
+            check(f"cut_pocket: notch listed {label} removes 24 cm3",
+                  near(before - after if after else None, 24.0), f"{before} -> {after}")
+        finally:
+            erase(c, [eid])
 
     left = c.ruby("Sketchup.active_model.active_entities.length")
     check("the model is left as it was found", left == before_count,
