@@ -302,8 +302,15 @@ check("markdown has the cutting plan", text.include?("- 90 × 20 Oak: 4 × 2400:
 person.name = '=HYPERLINK("x")'
 csv = server.send(:cut_list, "format" => "csv")[:result][:text]
 check("csv has a parts block and a stock block", csv.split("\n\n").length == 2, csv)
-check("csv rows", csv.include?("12,Slat,758,90,20,Oak,yes") && csv.include?("90 × 20,Oak,12,9096,9.096"), csv)
-check("csv quotes and defuses a formula-like name", csv.include?(%q{1,"'=HYPERLINK(""x"")",1765.2,579.2,0,Skin,no}), csv)
+check("csv rows", csv.include?(%q{12,"Slat",758,90,20,"Oak","yes"}) && csv.include?(%q{"90 × 20","Oak",12,9096,9.096}), csv)
+check("csv quotes and defuses a formula-like name", csv.include?(%q{1,"'=HYPERLINK(""x"")",1765.2,579.2,0,"Skin","no"}), csv)
+person.name = " \t=1+1;\r\n=2"
+csv = server.send(:cut_list, "format" => "csv")[:result][:text]
+check("csv flattens control characters and defuses a formula after spaces", csv.include?(%q{1,"'  =1+1; =2",}), csv)
+person.name = 'a\|<img src=x>`[x](y)' + "\n#"
+text = server.send(:cut_list, "format" => "markdown")[:result][:text]
+check("markdown escapes what would break the table or carry markup",
+      text.include?('| 1 | a\\\\\|\<img src=x\>\`\[x\](y) # |'), text)
 person.erase!
 $model.definitions.delete(chris)
 

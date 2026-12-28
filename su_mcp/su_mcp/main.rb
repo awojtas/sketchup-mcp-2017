@@ -3589,17 +3589,21 @@ module SU_MCP
       end
     end
 
+    # Names come from the model, so a cell can't break the table or carry
+    # markup: control characters flattened, then a backslash before anything
+    # that would close a cell or open a tag, code span or link.
     def markdown_cell(v)
-      text = v.is_a?(Numeric) ? cut_list_number(v) : v.to_s
-      text.gsub("|", "\\|").gsub(/[\r\n]+/, " ")
+      return cut_list_number(v) if v.is_a?(Numeric)
+      v.to_s.gsub(/[[:cntrl:]]+/, " ").gsub(/[\\|`\[\]<>]/) { |c| "\\#{c}" }
     end
 
-    # A text cell that a spreadsheet would read as a formula is prefixed with
-    # an apostrophe, since part names come from the model.
+    # Text cells are always quoted, with control characters flattened, and
+    # one a spreadsheet would read as a formula gets an apostrophe in front.
     def csv_cell(v)
-      text = v.is_a?(Numeric) ? cut_list_number(v) : v.to_s
-      text = "'#{text}" if v.is_a?(String) && text =~ /\A[=+\-@\t\r]/
-      text =~ /[",\r\n]/ ? "\"#{text.gsub('"', '""')}\"" : text
+      return cut_list_number(v) if v.is_a?(Numeric)
+      text = v.to_s.gsub(/[[:cntrl:]]+/, " ")
+      text = "'#{text}" if text =~ /\A\s*[=+\-@]/
+      "\"#{text.gsub('"', '""')}\""
     end
 
     def cut_list_buy_text(s)
