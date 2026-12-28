@@ -41,7 +41,7 @@ If SketchUp refuses the unsigned extension, set the loading policy to **Unrestri
 Put the version of the `.rbz` you downloaded after the `@`:
 
 ```bash
-uv tool install --force git+https://github.com/awojtas/sketchup-mcp-2017@v2.6.0
+uv tool install --force git+https://github.com/awojtas/sketchup-mcp-2017@v3.0.0
 uv tool update-shell
 ```
 
@@ -62,7 +62,7 @@ claude mcp add -s user sketchup -- sketchup-mcp
   "mcpServers": {
     "sketchup": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/awojtas/sketchup-mcp-2017@v2.6.0", "sketchup-mcp"]
+      "args": ["--from", "git+https://github.com/awojtas/sketchup-mcp-2017@v3.0.0", "sketchup-mcp"]
     }
   }
 }
