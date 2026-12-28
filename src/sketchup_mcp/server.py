@@ -1162,13 +1162,18 @@ def list_instances(ctx: Context, definition_name: Optional[str] = None,
 
 @mcp.tool()
 def cut_list(ctx: Context, container_id: Optional[int] = None,
-             units: str = "mm", axes: str = "part") -> str:
-    """List the parts in the model with their sizes, as a woodworker writes them.
+             units: str = "mm", axes: str = "part", format: str = "json",
+             stock_lengths: Optional[List[float]] = None,
+             kerf: Optional[float] = None) -> str:
+    """List the parts in the model with their sizes, as a woodworker writes them,
+    and the timber to buy for them.
 
     A part is a group or component instance with faces of its own. Assemblies
     -- containers holding only other containers -- are walked through, not
     listed. Parts with the same name, material and size share one row, with
-    dimensions largest first: "12 × Slat: 758 × 90 × 20 mm (Oak)".
+    dimensions largest first: "12 × Slat: 758 × 90 × 20 mm (Oak)". A part that
+    isn't a closed solid -- a flat figure, an open shell -- goes in not_solid
+    instead, and is left out of part_count and the stock.
 
     Args:
         container_id: entityID of an assembly (or a single part) to list.
@@ -1179,15 +1184,34 @@ def cut_list(ctx: Context, container_id: Optional[int] = None,
                       so a rotated board still reads as its length, width and
                       thickness. "world" measures it as it sits, which a
                       rotation inflates.
+        format:       "json" (default), "markdown" or "csv". Markdown and CSV
+                      return the parts, not_solid, stock and cutting plan as
+                      one `text` to paste into a design record or
+                      spreadsheet, without the ids.
+        stock_lengths: lengths the timber is sold in, in `units`, e.g.
+                      [2400, 3000, 3600, 4800]; at most 20. Adds a cutting
+                      plan per section.
+        kerf:         saw kerf in `units`, charged between pieces. Default 0.
+                      Needs stock_lengths.
 
     Each row carries quantity, name, length, width, thickness, material and
     the ids of its parts. A part painted in more than one material reports
     "mixed". loose_faces counts faces outside any group at the top, which
     belong to no part.
+
+    stock groups the rows by section (width × thickness) and material, with
+    pieces, total_length and linear_m. With stock_lengths, each section adds a
+    first-fit plan: buy (count per stock length), boards (the cuts on each,
+    and the offcut), waste and waste_percent (kerf and offcuts, against what
+    is bought), and too_long for pieces longer than any stock length.
     """
-    args: Dict[str, Any] = {"units": units, "axes": axes}
+    args: Dict[str, Any] = {"units": units, "axes": axes, "format": format}
     if container_id is not None:
         args["container_id"] = container_id
+    if stock_lengths is not None:
+        args["stock_lengths"] = stock_lengths
+    if kerf is not None:
+        args["kerf"] = kerf
     return _call(ctx, "cut_list", args, timeout=LONG_TIMEOUT)
 
 

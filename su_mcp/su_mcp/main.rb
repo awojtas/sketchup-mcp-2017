@@ -3479,10 +3479,218 @@ module SU_MCP
       rows.values.sort_by { |r| [r[:name], -r[:length], -r[:width], -r[:thickness], r[:material].to_s] }
     end
 
-    # cut_list({ "container_id": 123, "units": "mm", "axes": "part" })
+    # A closed solid: every edge of the part's own faces bounds exactly two of
+    # them. A flat figure, such as the template's scale figure, or an open
+    # shell fails. Group#manifold? isn't used because it also fails a board
+    # holding hardware in a sub-group, which is still a part.
+    def solid_part?(part)
+      edges = part[:faces].map { |f| f.edges }.flatten.uniq
+      !edges.empty? && edges.all? { |e| e.faces.length == 2 }
+    end
+
+    CUT_LIST_FORMATS = %w[json markdown csv].freeze
+    # Each stock length is a separate fill of every piece.
+    MAX_STOCK_LENGTHS = 20
+
+    # Stock lengths and kerf, in the cut list's units.
+    def cut_list_stock_params(params)
+      lengths = params["stock_lengths"]
+      kerf = params["kerf"]
+      return [nil, nil] if lengths.nil? && kerf.nil?
+      raise "cut_list: kerf needs stock_lengths" if lengths.nil?
+      valid = lengths.is_a?(Array) && !lengths.empty? && lengths.length <= MAX_STOCK_LENGTHS &&
+              lengths.all? { |v| v.is_a?(Numeric) && v > 0 }
+      raise "cut_list: stock_lengths must be a list of 1 to #{MAX_STOCK_LENGTHS} positive lengths, "             "got #{lengths.inspect}" unless valid
+      kerf = 0 if kerf.nil?
+      raise "cut_list: kerf must be a length of 0 or more, got #{kerf.inspect}" unless kerf.is_a?(Numeric) && kerf >= 0
+      [lengths.map { |v| v.to_f }.uniq.sort, kerf.to_f]
+    end
+
+    # First-fit decreasing, opening each new board at `open_length`, or at
+    # `longest` for a piece too long for that. Kerf is charged between
+    # pieces, not at the board's ends.
+    def cut_list_fill(pieces, open_length, longest, kerf)
+      boards = []
+      pieces.each do |p|
+        board = boards.find { |b| b[:used] + (b[:cuts].empty? ? 0 : kerf) + p[:length] <= b[:capacity] + 1e-6 }
+        unless board
+          board = { :capacity => p[:length] <= open_length + 1e-6 ? open_length : longest, :used => 0.0, :cuts => [] }
+          boards << board
+        end
+        board[:used] += (board[:cuts].empty? ? 0 : kerf) + p[:length]
+        board[:cuts] << p[:length]
+      end
+      boards
+    end
+
+    # A first-fit fill for each stock length to open boards at, each board
+    # then cut down to the shortest length that holds what was put on it,
+    # and whichever buys the least length.
+    def cut_list_plan(pieces, stock_lengths, kerf, places)
+      longest = stock_lengths.last
+      too_long = {}
+      fits = []
+      pieces.sort_by { |p| -p[:length] }.each do |p|
+        if p[:length] > longest + 1e-6
+          (too_long[p[:length]] ||= []) << p[:id]
+        else
+          fits << p
+        end
+      end
+      boards = stock_lengths.map do |open_length|
+        cut_list_fill(fits, open_length, longest, kerf).each do |b|
+          b[:length] = stock_lengths.find { |s| s >= b[:used] - 1e-6 }
+        end
+      end.min_by { |bs| [bs.inject(0.0) { |s, b| s + b[:length] }, bs.length] }
+      grouped = {}
+      boards.each do |b|
+        length = b[:length]
+        entry = grouped[[length, b[:cuts]]] ||= {
+          :length => length, :count => 0, :cuts => b[:cuts], :offcut => (length - b[:used]).round(places)
+        }
+        entry[:count] += 1
+      end
+      plan = grouped.values.sort_by { |b| [-b[:length], -b[:count], b[:cuts].map { |c| -c }] }
+      buy = {}
+      plan.each { |b| buy[b[:length]] = (buy[b[:length]] || 0) + b[:count] }
+      bought = plan.inject(0.0) { |s, b| s + b[:length] * b[:count] }
+      cut = fits.inject(0.0) { |s, p| s + p[:length] }
+      {
+        :buy => buy.map { |l, n| { :length => l, :count => n } }.sort_by { |b| -b[:length] },
+        :bought_length => bought.round(places),
+        :waste => (bought - cut).round(places),
+        :waste_percent => bought > 0 ? ((bought - cut) / bought * 100).round(1) : 0.0,
+        :boards => plan,
+        :too_long => too_long.map { |l, ids| { :length => l, :ids => ids } }
+      }
+    end
+
+    # Rows grouped by section (width × thickness) and material, with the
+    # length to buy, and a cutting plan when stock lengths are given.
+    def cut_list_stock(rows, units, stock_lengths, kerf)
+      per_inch, places = CUT_LIST_UNITS[units]
+      sections = {}
+      rows.each do |r|
+        s = sections[[r[:width], r[:thickness], r[:material]]] ||= {
+          :section => "#{cut_list_number(r[:width])} × #{cut_list_number(r[:thickness])}",
+          :width => r[:width], :thickness => r[:thickness], :material => r[:material], :pieces => []
+        }
+        r[:ids].each { |id| s[:pieces] << { :length => r[:length], :id => id } }
+      end
+      sections.values.sort_by { |s| [-s[:thickness], -s[:width], s[:material].to_s] }.map do |s|
+        total = s[:pieces].inject(0.0) { |sum, p| sum + p[:length] }
+        entry = {
+          :section => s[:section], :width => s[:width], :thickness => s[:thickness],
+          :material => s[:material], :pieces => s[:pieces].length, :total_length => total.round(places),
+          :linear_m => (total / per_inch * 0.0254).round(3)
+        }
+        entry.merge!(cut_list_plan(s[:pieces], stock_lengths, kerf, places)) if stock_lengths
+        entry
+      end
+    end
+
+    def markdown_cell(v)
+      text = v.is_a?(Numeric) ? cut_list_number(v) : v.to_s
+      text.gsub("|", "\\|").gsub(/[\r\n]+/, " ")
+    end
+
+    # A text cell that a spreadsheet would read as a formula is prefixed with
+    # an apostrophe, since part names come from the model.
+    def csv_cell(v)
+      text = v.is_a?(Numeric) ? cut_list_number(v) : v.to_s
+      text = "'#{text}" if v.is_a?(String) && text =~ /\A[=+\-@\t\r]/
+      text =~ /[",\r\n]/ ? "\"#{text.gsub('"', '""')}\"" : text
+    end
+
+    def cut_list_buy_text(s)
+      s[:buy].map { |b| "#{b[:count]} × #{cut_list_number(b[:length])}" }.join(", ")
+    end
+
+    def cut_list_markdown(r)
+      u = r[:units]
+      lines = []
+      table = lambda do |header, body|
+        lines << "| #{header.join(' | ')} |"
+        lines << "|#{header.map { '---' }.join('|')}|"
+        body.each { |cells| lines << "| #{cells.map { |c| markdown_cell(c) }.join(' | ')} |" }
+        lines << ""
+      end
+      part_cells = lambda do |row|
+        [row[:quantity], row[:name].empty? ? "(unnamed)" : row[:name], row[:length], row[:width], row[:thickness], row[:material]]
+      end
+      part_header = ["Qty", "Part", "Length (#{u})", "Width (#{u})", "Thickness (#{u})", "Material"]
+
+      lines << "## Parts" << ""
+      table.call(part_header, r[:rows].map { |row| part_cells.call(row) })
+      unless r[:not_solid].empty?
+        lines << "## Not solid" << "" << "Not closed solids, so left out of the parts and the stock." << ""
+        table.call(part_header, r[:not_solid].map { |row| part_cells.call(row) })
+      end
+      lines << "Loose faces outside any part: #{r[:loose_faces]}." << "" if r[:loose_faces] > 0
+
+      planned = r.key?(:stock_lengths)
+      lines << "## Stock" << ""
+      lines << "Stock lengths #{r[:stock_lengths].map { |v| cut_list_number(v) }.join(', ')} #{u}, kerf #{cut_list_number(r[:kerf])} #{u}." << "" if planned
+      header = ["Section (#{u})", "Material", "Pieces", "Total (#{u})", "Linear m"]
+      header += ["Buy", "Waste (#{u})", "Waste %"] if planned
+      table.call(header, r[:stock].map do |s|
+        cells = [s[:section], s[:material], s[:pieces], s[:total_length], s[:linear_m]]
+        cells += [cut_list_buy_text(s), s[:waste], s[:waste_percent]] if planned
+        cells
+      end)
+      if planned
+        lines << "## Cutting plan" << ""
+        r[:stock].each do |s|
+          name = [s[:section], s[:material]].compact.join(" ")
+          s[:boards].each do |b|
+            cuts = b[:cuts].map { |c| cut_list_number(c) }.join(", ")
+            lines << "- #{markdown_cell(name)}: #{b[:count]} × #{cut_list_number(b[:length])}: #{cuts} (offcut #{cut_list_number(b[:offcut])})"
+          end
+          s[:too_long].each do |t|
+            lines << "- #{markdown_cell(name)}: #{t[:ids].length} × #{cut_list_number(t[:length])} is longer than any stock length"
+          end
+        end
+        lines << ""
+      end
+      lines.join("\n")
+    end
+
+    # Blocks separated by a blank line: parts, stock, and the cutting plan.
+    def cut_list_csv(r)
+      u = r[:units]
+      planned = r.key?(:stock_lengths)
+      blocks = []
+      parts = [["quantity", "name", "length_#{u}", "width_#{u}", "thickness_#{u}", "material", "solid"]]
+      r[:rows].each { |row| parts << [row[:quantity], row[:name], row[:length], row[:width], row[:thickness], row[:material], "yes"] }
+      r[:not_solid].each { |row| parts << [row[:quantity], row[:name], row[:length], row[:width], row[:thickness], row[:material], "no"] }
+      blocks << parts
+      header = ["section_#{u}", "material", "pieces", "total_#{u}", "linear_m"]
+      header += ["buy", "waste_#{u}", "waste_percent"] if planned
+      stock = [header]
+      r[:stock].each do |s|
+        cells = [s[:section], s[:material], s[:pieces], s[:total_length], s[:linear_m]]
+        cells += [cut_list_buy_text(s), s[:waste], s[:waste_percent]] if planned
+        stock << cells
+      end
+      blocks << stock
+      if planned
+        plan = [["section_#{u}", "material", "stock_#{u}", "count", "cuts_#{u}", "offcut_#{u}"]]
+        r[:stock].each do |s|
+          s[:boards].each do |b|
+            plan << [s[:section], s[:material], b[:length], b[:count], b[:cuts].map { |c| cut_list_number(c) }.join(" "), b[:offcut]]
+          end
+          s[:too_long].each { |t| plan << [s[:section], s[:material], "too long", t[:ids].length, cut_list_number(t[:length]), ""] }
+        end
+        blocks << plan
+      end
+      blocks.map { |rows| rows.map { |cells| cells.map { |c| csv_cell(c) }.join(",") }.join("\n") }.join("\n\n") + "\n"
+    end
+
+    # cut_list({ "container_id": 123, "units": "mm", "axes": "part", "format": "markdown",
+    #            "stock_lengths": [2400, 3000], "kerf": 3 })
     def cut_list(params)
       params ||= {}
-      reject_unknown_params!(params, %w[container_id units axes], "cut_list")
+      reject_unknown_params!(params, %w[container_id units axes format stock_lengths kerf], "cut_list")
       model = Sketchup.active_model
       raise "No active model" unless model
 
@@ -3490,17 +3698,28 @@ module SU_MCP
       raise "cut_list: units must be one of #{CUT_LIST_UNITS.keys.join(', ')}" unless CUT_LIST_UNITS.key?(units)
       axes = (params["axes"] || "part").to_s.downcase
       raise "cut_list: axes must be part or world" unless %w[part world].include?(axes)
+      format = (params["format"] || "json").to_s.downcase
+      raise "cut_list: format must be one of #{CUT_LIST_FORMATS.join(', ')}" unless CUT_LIST_FORMATS.include?(format)
+      stock_lengths, kerf = cut_list_stock_params(params)
 
       entities, transform = cut_list_scope(model, params["container_id"])
       found = survey(entities, transform)
-      rows = cut_list_rows(found[:parts], axes, units)
-      {
-        success: true,
-        result: {
-          units: units, axes: axes, part_count: found[:parts].length,
-          rows: rows, loose_faces: found[:loose_faces]
-        }
+      solid, not_solid = found[:parts].partition { |p| solid_part?(p) }
+      rows = cut_list_rows(solid, axes, units)
+      result = {
+        units: units, axes: axes, part_count: solid.length,
+        rows: rows, not_solid: cut_list_rows(not_solid, axes, units),
+        stock: cut_list_stock(rows, units, stock_lengths, kerf), loose_faces: found[:loose_faces]
       }
+      if stock_lengths
+        result[:stock_lengths] = stock_lengths
+        result[:kerf] = kerf
+      end
+      unless format == "json"
+        text = format == "csv" ? cut_list_csv(result) : cut_list_markdown(result)
+        result = { units: units, axes: axes, format: format, part_count: solid.length, text: text }
+      end
+      { success: true, result: result }
     end
 
     # Drop what definitions.load brought in, and nothing else. DefinitionList
