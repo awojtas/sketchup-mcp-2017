@@ -1,6 +1,6 @@
 [project]
 name = "sketchup-mcp"
-version = "2.0.0"
+dynamic = ["version"]
 description = "Sketchup integration through Model Context Protocol"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -31,8 +31,13 @@ sketchup-mcp = "sketchup_mcp.server:main"
 sketchup = "sketchup_mcp.server:mcp"
 
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=64", "setuptools-scm>=8", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 package-dir = {"" = "src"} 
+
+# The release tag is the only place a version is written. Without git history
+# (a source zip) there is no tag to read, so say so rather than guess.
+[tool.setuptools_scm]
+fallback_version = "0+unknown"

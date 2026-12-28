@@ -47,6 +47,16 @@ uv tool update-shell
 
 Open a new terminal afterwards, so that `sketchup-mcp` is on `PATH`.
 
+`uv tool list` should then show `sketchup-mcp` at the version you installed.
+
+**Upgrading on Windows:** close or disconnect every session using the server first (`/mcp` in Claude Code, or quit Claude Desktop). A running client locks its files, so the install fails with `Access is denied` part-way through and leaves the client unable to start for any new session. Check nothing is left over with:
+
+```powershell
+Get-Process sketchup-mcp -ErrorAction SilentlyContinue
+```
+
+Stop any it lists, then re-run the install.
+
 ### 4. Connect Claude
 
 **Claude Code** (`-s user` makes it available in every folder):

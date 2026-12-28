@@ -1,4 +1,5 @@
 from mcp.server.fastmcp import FastMCP, Context, Image
+import importlib.metadata
 import inspect
 import socket
 import json
@@ -24,13 +25,17 @@ logging.basicConfig(
 )
 logger = logging.getLogger("SketchupMCPServer")
 
-__version__ = "2.0.0"
-logger.info("SketchupMCP Server %s starting up", __version__)
-
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
 PROTOCOL = 7
+
+# Stamped from the release tag at install time, so it can't drift from it.
+try:
+    __version__ = importlib.metadata.version("sketchup-mcp")
+except importlib.metadata.PackageNotFoundError:
+    __version__ = "unknown (not installed)"
+logger.info("SketchupMCP Server %s (protocol %d) starting up", __version__, PROTOCOL)
 
 
 # ───── Typed errors ───────────────────────────────────────────────────────
