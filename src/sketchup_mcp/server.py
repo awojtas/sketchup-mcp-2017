@@ -28,7 +28,7 @@ logger = logging.getLogger("SketchupMCPServer")
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 13
+PROTOCOL = 14
 
 # Stamped from the release tag at install time, so it can't drift from it.
 try:
@@ -422,16 +422,24 @@ def create_component(
     dimensions: List[float] = None,
     units: str = "cm",
     name: Optional[str] = None,
-    component: bool = False
+    component: bool = False,
+    top_diameter: Optional[float] = None
 ) -> str:
     """Create a primitive as a Group in SketchUp, in one undo step.
 
     Args:
-        type:       "cube", "cylinder", "sphere" or "cone".
+        type:       "cube", "cylinder", "sphere", "cone" or "frustum".
         position:   [x, y, z] of the base corner/centre, in CENTIMETRES.
         dimensions: [x, y, z] extents, in CENTIMETRES, each greater than 0.
-                    A cylinder's or cone's x and y are its diameter and must
-                    be equal; a sphere's x, y and z must all be equal.
+                    A cylinder's, cone's or frustum's x and y are its (base)
+                    diameter and must be equal; a sphere's x, y and z must
+                    all be equal.
+        top_diameter: a frustum's top diameter, required for one and refused
+                    for any other type. A frustum is a round taper -- a
+                    turned leg with a smaller foot is type "frustum",
+                    dimensions [4.5, 4.5, 24], top_diameter 3 standing on its
+                    foot. A top wider than the base flares, and then the
+                    part's x and y extents are the top's.
         units:      "cm" (default) or "in" to supply SketchUp internal units.
         name:       optional name for the new group.
         component:  make the part a component instead of a group, with a
@@ -449,7 +457,7 @@ def create_component(
     requested 10cm cube came out 25.4cm with no error.
 
     Round parts are 24-sided with softened facets, so they come out a little
-    under true volume: about 1.1% for a cylinder or cone. A part that doesn't come out solid is
+    under true volume: about 1.1% for a cylinder, cone or frustum. A part that doesn't come out solid is
     refused and nothing is left behind.
 
     Returns the new group as measure reports it, plus manifold and volume_cm3.
@@ -464,6 +472,8 @@ def create_component(
         args["name"] = name
     if component:
         args["component"] = True
+    if top_diameter is not None:
+        args["top_diameter"] = top_diameter
     return _call(ctx, "create_component", args)
 
 @mcp.tool()
@@ -923,8 +933,9 @@ def create_components(ctx: Context, items: List[Dict[str, Any]]) -> str:
 
     Args:
         items: list of specs, each taking the same fields as create_component:
-               {"type": "cube"|"cylinder"|"sphere"|"cone",
+               {"type": "cube"|"cylinder"|"sphere"|"cone"|"frustum",
                 "position": [x, y, z], "dimensions": [x, y, z],
+                "top_diameter": a frustum's, in the same units,
                 "units": "cm" (default) or "in", "name": optional,
                 "component": optional, true to share a definition}
 
