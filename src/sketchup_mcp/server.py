@@ -30,7 +30,7 @@ logger.info("SketchupMCP Server %s starting up", __version__)
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 4
+PROTOCOL = 5
 
 
 # ───── Typed errors ───────────────────────────────────────────────────────
@@ -436,61 +436,35 @@ def create_component(
     Round parts are 24-sided with softened facets, so they come out a little
     under true volume: about 1.1% for a cylinder or cone. A part that doesn't come out solid is
     refused and nothing is left behind.
+
+    Returns the new group as measure reports it, plus manifold and volume_cm3.
     """
-    try:
-        logger.info(f"create_component called with type={type}, position={position}, dimensions={dimensions}, request_id={ctx.request_id}")
-        
-        sketchup = get_sketchup_connection()
-        
-        params = {
-            "name": "create_component",
-            "arguments": {
-                "type": type,
-                "position": position or [0,0,0],
-                "dimensions": dimensions or [1,1,1],
-                "units": units,
-                **({"name": name} if name is not None else {})
-            }
-        }
-        
-        logger.info(f"Calling send_command with method='tools/call', params={params}, request_id={ctx.request_id}")
-        
-        result = sketchup.send_command(
-            method="tools/call",
-            params=params,
-            request_id=ctx.request_id
-        )
-        
-        logger.info(f"create_component result: {result}")
-        return json.dumps(result)
-    except Exception as e:
-        logger.error(f"Error in create_component: {str(e)}")
-        return f"Error creating component: {str(e)}"
+    args: Dict[str, Any] = {
+        "type": type,
+        "position": position or [0, 0, 0],
+        "dimensions": dimensions or [1, 1, 1],
+        "units": units,
+    }
+    if name is not None:
+        args["name"] = name
+    return _call(ctx, "create_component", args)
 
 @mcp.tool()
 def delete_component(
     ctx: Context,
-    id: str
+    id: int
 ) -> str:
-    """Delete a component by ID"""
-    try:
-        sketchup = get_sketchup_connection()
-        result = sketchup.send_command(
-            method="tools/call",
-            params={
-                "name": "delete_component",
-                "arguments": {"id": id}
-            },
-            request_id=ctx.request_id
-        )
-        return json.dumps(result)
-    except Exception as e:
-        return f"Error deleting component: {str(e)}"
+    """Delete a component by ID.
+
+    Returns what was deleted, measured just before: the same fields as
+    measure, plus deleted: true once the entity is gone.
+    """
+    return _call(ctx, "delete_component", {"id": id})
 
 @mcp.tool()
 def transform_component(
     ctx: Context,
-    id: str,
+    id: int,
     position: List[float] = None,
     translate: List[float] = None,
     rotation: List[float] = None,
@@ -520,32 +494,22 @@ def transform_component(
     as applied, then disappears. Sliding one WITHIN its plane is fine. Pass
     unglue to override, but note that permission does not make it stick --
     SketchUp still enforces the constraint.
-    """
-    try:
-        sketchup = get_sketchup_connection()
-        arguments = {"id": id}
-        if position is not None:
-            arguments["position"] = position
-        if translate is not None:
-            arguments["translate"] = translate
-        if rotation is not None:
-            arguments["rotation"] = rotation
-        if scale is not None:
-            arguments["scale"] = scale
-        if unglue:
-            arguments["unglue"] = True
 
-        result = sketchup.send_command(
-            method="tools/call",
-            params={
-                "name": "transform_component",
-                "arguments": arguments
-            },
-            request_id=ctx.request_id
-        )
-        return json.dumps(result)
-    except Exception as e:
-        return f"Error transforming component: {str(e)}"
+    Returns the entity as measure reports it afterwards, plus manifold and
+    volume_cm3 for groups and components.
+    """
+    arguments: Dict[str, Any] = {"id": id}
+    if position is not None:
+        arguments["position"] = position
+    if translate is not None:
+        arguments["translate"] = translate
+    if rotation is not None:
+        arguments["rotation"] = rotation
+    if scale is not None:
+        arguments["scale"] = scale
+    if unglue:
+        arguments["unglue"] = True
+    return _call(ctx, "transform_component", arguments)
 
 @mcp.tool()
 def get_selection(ctx: Context) -> str:
@@ -567,26 +531,14 @@ def get_selection(ctx: Context) -> str:
 @mcp.tool()
 def set_material(
     ctx: Context,
-    id: str,
+    id: int,
     material: str
 ) -> str:
-    """Set material for a component"""
-    try:
-        sketchup = get_sketchup_connection()
-        result = sketchup.send_command(
-            method="tools/call",
-            params={
-                "name": "set_material",
-                "arguments": {
-                    "id": id,
-                    "material": material
-                }
-            },
-            request_id=ctx.request_id
-        )
-        return json.dumps(result)
-    except Exception as e:
-        return f"Error setting material: {str(e)}"
+    """Set material for a component.
+
+    Returns the entity as measure reports it, including the material applied.
+    """
+    return _call(ctx, "set_material", {"id": id, "material": material})
 
 @mcp.tool()
 def export_scene(
@@ -613,8 +565,8 @@ def export_scene(
 @mcp.tool()
 def create_finger_joint(
     ctx: Context,
-    board1_id: str,
-    board2_id: str,
+    board1_id: int,
+    board2_id: int,
     fingers: int = 5,
     across: Optional[str] = None,
 ) -> str:
@@ -649,8 +601,8 @@ def create_finger_joint(
 @mcp.tool()
 def create_mortise_tenon(
     ctx: Context,
-    mortise_id: str,
-    tenon_id: str,
+    mortise_id: int,
+    tenon_id: int,
     width: Optional[float] = None,
     height: Optional[float] = None,
     across: Optional[str] = None,
@@ -690,8 +642,8 @@ def create_mortise_tenon(
 @mcp.tool()
 def create_dovetail(
     ctx: Context,
-    tail_id: str,
-    pin_id: str,
+    tail_id: int,
+    pin_id: int,
     tails: int = 2,
     angle: float = 10.0,
     across: Optional[str] = None,
@@ -774,7 +726,7 @@ def check_model(ctx: Context, limit: int = 50, max_faces: int = 4000) -> str:
 
 
 @mcp.tool()
-def array_copy(ctx: Context, id: str, count: int, offset: List[float],
+def array_copy(ctx: Context, id: int, count: int, offset: List[float],
                unglue: bool = False) -> str:
     """Repeat an entity along a vector -- slats, pickets, balusters, shelves.
 
@@ -893,11 +845,13 @@ def create_text(
     return _call(ctx, "create_text", args)
 
 
+# No return annotation: FastMCP would otherwise copy the text into a
+# structured {"result": ...} block, encoding the value a second time.
 @mcp.tool()
 def eval_ruby(
     ctx: Context,
     code: str
-) -> str:
+):
     """Evaluate arbitrary Ruby code in SketchUp.
 
     Units: SketchUp works in INCHES internally, so raw Ruby here returns
@@ -918,38 +872,41 @@ def eval_ruby(
 
     Constants defined here do NOT leak between calls (each call gets its own
     module scope), and neither do local variables. Pass state via entityIDs.
+
+    Returns the value itself: JSON for a Hash, Array, number, boolean or nil,
+    and a String as-is, unquoted. A value JSON can't hold (NaN, say) comes
+    back as its inspect string. Anything printed follows in a second block
+    headed "stdout:".
     """
     try:
-        logger.info(f"eval_ruby called with code length: {len(code)}")
-        
-        sketchup = get_sketchup_connection()
-        
-        result = sketchup.send_command(
+        result = get_sketchup_connection().send_command(
             method="tools/call",
-            params={
-                "name": "eval_ruby",
-                "arguments": {
-                    "code": code
-                }
-            },
-            request_id=ctx.request_id
+            params={"name": "eval_ruby", "arguments": {"code": code}},
+            request_id=ctx.request_id,
         )
-        
-        logger.info(f"eval_ruby result: {result}")
-        
-        # Format the response to include the result
-        response = {
-            "success": True,
-            "result": result.get("content", [{"text": "Success"}])[0].get("text", "Success") if isinstance(result.get("content"), list) and len(result.get("content", [])) > 0 else "Success"
-        }
-        
-        return json.dumps(response)
     except Exception as e:
         logger.error(f"Error in eval_ruby: {str(e)}")
-        return json.dumps({
-            "success": False,
-            "error": str(e)
-        })
+        return json.dumps({"success": False, "error": str(e)})
+
+    structured = result.get("structured") or {}
+    text = _eval_text(structured)
+    stdout = structured.get("stdout")
+    return [text, "stdout:\n" + stdout] if stdout else text
+
+
+def _eval_text(structured: Dict[str, Any]) -> str:
+    """eval_ruby's value as the text a caller reads, encoded once.
+
+    This was JSON inside a JSON string inside the MCP text, with inspect
+    repeating the value, so a short string cost about four times its size in
+    escapes.
+    """
+    if "inspect" in structured:
+        return structured["inspect"]
+    value = structured.get("value")
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
 # ──────────────────────────────────────────────────────────────────────────
 # Phase B + C: new tools (batch, undo_last, measure, snapshot,

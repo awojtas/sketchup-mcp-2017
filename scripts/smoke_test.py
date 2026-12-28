@@ -155,29 +155,29 @@ def t_eval_simple_scalar(c: Client) -> None:
     r = c.send("eval_ruby", {"code": "1 + 2"})
     st = r["result"]["structured"]
     assert st["class"] == "Integer"
-    assert json.loads(st["value"]) == 3
+    assert st["value"] == 3
 
 
 def t_eval_hash_result(c: Client) -> None:
     r = c.send("eval_ruby", {"code": '{a: 1, b: "two"}'})
     st = r["result"]["structured"]
     assert st["class"] == "Hash"
-    # value is JSON-encoded
-    v = json.loads(st["value"])
-    assert v == {"a": 1, "b": "two"}
+    assert st["value"] == {"a": 1, "b": "two"}
 
 
 def t_eval_large_payload(c: Client) -> None:
     # 50 KB of Ruby — verifies buffered read and big response framing.
     body = 'x = 0\n' + ('x += 1\n' * 10000) + 'x'
     r = c.send("eval_ruby", {"code": body}, timeout=60.0)
-    assert json.loads(r["result"]["structured"]["value"]) == 10000
+    assert r["result"]["structured"]["value"] == 10000
 
 
 def t_eval_multiline_string(c: Client) -> None:
     code = 'puts "hello\nworld"; "multi\nline"'
     r = c.send("eval_ruby", {"code": code})
-    assert "multi" in r["result"]["structured"]["inspect"]
+    st = r["result"]["structured"]
+    assert st["value"] == "multi\nline"
+    assert st["stdout"] == "hello\nworld\n"
 
 
 def t_eval_error_has_backtrace(c: Client) -> None:
@@ -236,7 +236,7 @@ def t_persistent_reuse(c: Client) -> None:
     # (tests the persistent-connection fix).
     for i in range(20):
         r = c.send("eval_ruby", {"code": str(i)})
-        assert json.loads(r["result"]["structured"]["value"]) == i
+        assert r["result"]["structured"]["value"] == i
 
 
 def t_reconnect_after_close(c: Client) -> None:

@@ -75,6 +75,22 @@ async def main():
     missing = [t.name for t in tools if t.name not in allowed]
     check("no tool bypasses the check", not missing, f"unguarded: {missing}")
 
+    # Ids were string in some tools and integer in others. Integer everywhere,
+    # and pydantic still accepts a numeric string, so either form works.
+    print("\nid parameters are integers")
+    for t in tools:
+        for arg, spec in (t.inputSchema or {}).get("properties", {}).items():
+            if arg == "id" or arg.endswith("_id"):
+                # An optional id is anyOf integer/null.
+                types = {s.get("type") for s in spec.get("anyOf", [spec])} - {"null"}
+                check(f"{t.name}.{arg} is an integer", types == {"integer"}, str(spec))
+    for name, args in [
+        ("transform_component", {"id": "12", "translate": [1, 0, 0]}),
+        ("set_material", {"id": 12, "material": "red"}),
+    ]:
+        msg = await call(name, args)
+        check(f"{name}: id {args['id']!r} accepted", msg is None, f"rejected with {msg!r}")
+
     # A tool registered by some other path would silently lose its guard, so
     # compare against the schema rather than trusting registration.
     print("\nthe allowed set matches each tool's schema")
