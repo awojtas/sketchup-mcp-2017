@@ -41,6 +41,9 @@ jobs:
       - name: Primitive tests
         run: ruby tests/test_create_component.rb
 
+      - name: Operation nesting tests
+        run: ruby tests/test_operations.rb
+
       - name: Export tests
         run: ruby tests/test_export.rb
 
