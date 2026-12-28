@@ -65,6 +65,9 @@ jobs:
       - name: Groove and rebate tests
         run: ruby tests/test_grooves.rb
 
+      - name: Hole tests
+        run: ruby tests/test_holes.rb
+
       - name: Inspection tool tests
         run: ruby tests/test_inspection.rb
 

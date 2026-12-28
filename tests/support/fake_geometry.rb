@@ -166,3 +166,30 @@ class FakeModel
   def abort_operation; @operations << [:abort]; end
   def find_entity_by_id(id); @active_entities.groups.find { |g| g.entityID == id }; end
 end
+
+# A flat face as cut_hole's hole_faces gives it: world inches, the outward
+# normal, its edges, and whether a point on its plane lies on it. corners are
+# centimetres, in order round the face; a point is on it inside their bounds,
+# which is exact for the rectangles these tests use.
+def hole_face(normal, corners)
+  pts = corners.map { |p| p.map { |v| v / 2.54 } }
+  len = Math.sqrt(normal.map { |v| v * v }.inject(:+))
+  n = normal.map { |v| v / len }
+  lo = (0..2).map { |k| pts.map { |p| p[k] }.min }
+  hi = (0..2).map { |k| pts.map { |p| p[k] }.max }
+  { normal: n, d: (0..2).map { |k| n[k] * pts[0][k] }.inject(:+),
+    edges: pts.each_with_index.map { |p, i| [p, pts[(i + 1) % pts.length]] },
+    contains: lambda { |q| (0..2).all? { |k| q[k] >= lo[k] - 1e-6 && q[k] <= hi[k] + 1e-6 } } }
+end
+
+# The six faces of a box spanning min..max, in centimetres.
+def hole_box(min, max)
+  x0, y0, z0 = min
+  x1, y1, z1 = max
+  [hole_face([0, 0, 1], [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]),
+   hole_face([0, 0, -1], [[x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]]),
+   hole_face([1, 0, 0], [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]]),
+   hole_face([-1, 0, 0], [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]]),
+   hole_face([0, 1, 0], [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]]),
+   hole_face([0, -1, 0], [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]])]
+end
