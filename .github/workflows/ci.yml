@@ -71,6 +71,9 @@ jobs:
       - name: Return value tests
         run: ruby tests/test_return_values.rb
 
+      - name: Rotation tests
+        run: ruby tests/test_rotation.rb
+
       - name: Snapshot, material and part tests
         run: ruby tests/test_snapshot_and_material.rb
 

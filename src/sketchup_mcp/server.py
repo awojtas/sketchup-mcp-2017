@@ -28,7 +28,7 @@ logger = logging.getLogger("SketchupMCPServer")
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 12
+PROTOCOL = 13
 
 # Stamped from the release tag at install time, so it can't drift from it.
 try:
@@ -485,6 +485,9 @@ def transform_component(
     position: List[float] = None,
     translate: List[float] = None,
     rotation: List[float] = None,
+    pivot: List[float] = None,
+    axis: List[float] = None,
+    angle: Optional[float] = None,
     scale: List[float] = None,
     unglue: bool = False
 ) -> str:
@@ -496,7 +499,16 @@ def transform_component(
                    entity so its origin lands here, matching the position_cm
                    that measure reports.
         translate: RELATIVE offset [dx, dy, dz] in CENTIMETRES.
-        rotation:  [rx, ry, rz] in degrees, about the entity's bounds centre.
+        rotation:  [rx, ry, rz] in degrees, about X, then Y, then Z, through
+                   pivot, or else the entity's bounds centre.
+        pivot:     [x, y, z] in CENTIMETRES, the point a turn goes through, in
+                   the same coordinates as position. Lean a backrest about its
+                   bottom edge, swing a door on its hinge line, splay a leg
+                   about its top.
+        axis:      [dx, dy, dz], one direction to turn about, through pivot or
+                   the bounds centre. Use with angle, instead of rotation.
+        angle:     degrees to turn about axis. Positive is anticlockwise
+                   seen from the tip of axis (right-hand rule), as for rotation.
         scale:     [sx, sy, sz] multipliers.
         unglue:    allow a glue-to component to leave its glue plane.
 
@@ -522,6 +534,12 @@ def transform_component(
         arguments["translate"] = translate
     if rotation is not None:
         arguments["rotation"] = rotation
+    if pivot is not None:
+        arguments["pivot"] = pivot
+    if axis is not None:
+        arguments["axis"] = axis
+    if angle is not None:
+        arguments["angle"] = angle
     if scale is not None:
         arguments["scale"] = scale
     if unglue:
