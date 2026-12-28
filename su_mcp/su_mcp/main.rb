@@ -40,7 +40,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 18
+    PROTOCOL = 19
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -3825,13 +3825,16 @@ module SU_MCP
     # get backwards and puts the dowels outside the frame. Here every hole is
     # checked to remove exactly its own volume, and every dowel to sit exactly
     # where its holes are, before anything is committed.
+    #
+    # plug_diameter and plug_depth also counterbore board1's outer face over
+    # each blind dowel and fill it with a flush plug of its own definition.
     def create_dowel_joint(params)
       name = "create_dowel_joint"
       model = Sketchup.active_model
       raise "No active model" unless model
       reject_unknown_params!(params, %w[board1_id board2_id count diameter depth_into_second
-                                        depth_into_first through_first across
-                                        verbose all_instances make_unique], name)
+                                        depth_into_first through_first across plug_diameter
+                                        plug_depth verbose all_instances make_unique], name)
 
       count = params["count"]
       unless count.is_a?(Numeric) && count == count.to_i && count >= 1
@@ -3845,6 +3848,22 @@ module SU_MCP
       if through && depth1
         raise "depth_into_first and through_first both say how deep board1 is " \
               "bored: through_first bores right through it, so leave depth_into_first out."
+      end
+      plug_diameter = dowel_length_param(params, "plug_diameter", false)
+      plug_depth = dowel_length_param(params, "plug_depth", false)
+      plugged = !(plug_diameter.nil? && plug_depth.nil?)
+      if plugged
+        unless plug_diameter && plug_depth
+          raise "plug_diameter and plug_depth go together: pass both for plugs, or neither."
+        end
+        if through
+          raise "Plugs cover blind dowels from board1's outer face, where through_first " \
+                "brings the dowel ends out. Leave through_first out for plugs."
+        end
+        if plug_diameter <= diameter
+          raise "plug_diameter must be wider than the dowel it covers, #{diameter} cm, " \
+                "got #{plug_diameter}."
+        end
       end
 
       a, b, shared, before_a, before_b = joint_boards(model, params, name, %w[board1_id board2_id])
@@ -3876,6 +3895,12 @@ module SU_MCP
           raise "depth_into_first of #{depth1.round(3)} cm would break out of board1, " \
                 "which is #{thick_a.round(3)} cm thick along #{AXIS_NAMES[axis]}. " \
                 "Bore less deep, or pass through_first: true for through-dowels."
+        end
+        if plugged && depth1 + plug_depth >= thick_a - 1e-6
+          raise "A #{plug_depth} cm counterbore for the plugs would meet the " \
+                "#{depth1.round(3)} cm dowel holes in board1, which is " \
+                "#{thick_a.round(3)} cm thick along #{AXIS_NAMES[axis]}. Use a " \
+                "shallower plug_depth or depth_into_first."
         end
       end
       if depth2 >= thick_b - 1e-6
@@ -3914,20 +3939,49 @@ module SU_MCP
       area = 0.5 * ROUND_SEGMENTS * radius * radius * Math.sin(2 * Math::PI / ROUND_SEGMENTS)
       centre_side = (contact[:min][side] + contact[:max][side]) / 2.0
       centres = (0...count).map { |i| contact[:min][across] + (i + 0.5) * pitch }
-      holes = centres.map do |c|
-        joint_profile(axis, across, side, plane,
-                      angles.map { |t| [c + radius * Math.cos(t), centre_side + radius * Math.sin(t)] })
+      circles = lambda do |at, r|
+        centres.map do |c|
+          joint_profile(axis, across, side, at,
+                        angles.map { |t| [c + r * Math.cos(t), centre_side + r * Math.sin(t)] })
+        end
       end
+      boxes = lambda do |r, low, len|
+        centres.map do |c|
+          lo = [0.0, 0.0, 0.0]
+          hi = [0.0, 0.0, 0.0]
+          lo[axis], hi[axis] = low, low + len
+          lo[across], hi[across] = c - r, c + r
+          lo[side], hi[side] = centre_side - r, centre_side + r
+          { :min => lo, :max => hi }
+        end
+      end
+      holes = circles.call(plane, radius)
 
       length = depth1 + depth2
       low = toward_b > 0 ? plane - depth1 : plane - depth2
-      dowel_boxes = centres.map do |c|
-        lo = [0.0, 0.0, 0.0]
-        hi = [0.0, 0.0, 0.0]
-        lo[axis], hi[axis] = low, low + length
-        lo[across], hi[across] = c - radius, c + radius
-        lo[side], hi[side] = centre_side - radius, centre_side + radius
-        { :min => lo, :max => hi }
+      dowel_boxes = boxes.call(radius, low, length)
+
+      plug_radius = plug_area = counterbores = nil
+      plug_boxes = []
+      if plugged
+        plug_radius = plug_diameter / 2.0
+        plug_area = area * (plug_radius / radius)**2
+        if plug_diameter >= pitch
+          raise "#{count} plugs of #{plug_diameter} cm do not fit side by side in the " \
+                "#{span.round(3)} cm the boards share across #{AXIS_NAMES[across]}. " \
+                "Use fewer dowels or a smaller plug_diameter."
+        end
+        if centre_side - plug_radius < box_a[:min][side] - 1e-6 ||
+           centre_side + plug_radius > box_a[:max][side] + 1e-6 ||
+           centres.first - plug_radius < box_a[:min][across] - 1e-6 ||
+           centres.last + plug_radius > box_a[:max][across] + 1e-6
+          raise "a #{plug_diameter} cm plug does not fit on board1's outer face: it " \
+                "would run past the board's edge."
+        end
+        # board1 lies on the far side of the shared face from board2.
+        outer = toward_b > 0 ? box_a[:min][axis] : box_a[:max][axis]
+        counterbores = circles.call(outer, plug_radius)
+        plug_boxes = boxes.call(plug_radius, toward_b > 0 ? outer : outer - plug_depth, plug_depth)
       end
 
       own = nil
@@ -3939,15 +3993,21 @@ module SU_MCP
           apply_joint_cut(a, hole, depth1)
           apply_joint_cut(b, hole, depth2)
         end
+        (counterbores || []).each { |counterbore| apply_joint_cut(a, counterbore, plug_depth) }
 
-        definition = dowel_definition(model, diameter, length)
         container = a.parent.respond_to?(:entities) ? a.parent.entities : model.active_entities
-        dowels = dowel_boxes.map do |box|
-          origin = box[:min].dup
-          origin[across] += radius
-          origin[side] += radius
-          add_dowel(container, definition, origin, axis, across, side)
+        place = lambda do |definition, r, at|
+          at.map do |box|
+            origin = box[:min].dup
+            origin[across] += r
+            origin[side] += r
+            add_dowel(container, definition, origin, axis, across, side)
+          end
         end
+        definition = dowel_definition(model, diameter, length)
+        dowels = place.call(definition, radius, dowel_boxes)
+        plug_definition = plugged ? dowel_definition(model, plug_diameter, plug_depth, "Dowel plug") : nil
+        plugs = plugged ? place.call(plug_definition, plug_radius, plug_boxes) : []
 
         after_a = solid_stats(a)
         after_b = solid_stats(b)
@@ -3960,51 +4020,61 @@ module SU_MCP
         # Each board loses exactly its holes, and each dowel sits exactly in
         # its pair. Together these are the volume identity -- dowels plus
         # bored boards come to the boards before -- with positions as well,
-        # which volume alone does not see.
+        # which volume alone does not see. Plugs count the same way against
+        # their counterbores.
         [[a, "board1", before_a, after_a, depth1], [b, "board2", before_b, after_b, depth2]].each do |board, role, before, after, depth|
           expected = count * area * depth
+          described = "#{count} holes of #{diameter} cm, #{depth.round(3)} cm deep"
+          if plugged && board == a
+            expected += count * plug_area * plug_depth
+            described += ", and their counterbores of #{plug_diameter} cm, #{plug_depth} cm deep,"
+          end
           removed = before[:volume_cm3] - after[:volume_cm3]
           next if (removed - expected).abs <= [expected * 0.001, 0.01].max
           raise "#{role} ##{board.entityID} lost #{removed.round(3)} cm3 where " \
-                "#{count} holes of #{diameter} cm, #{depth.round(3)} cm deep, are " \
-                "#{expected.round(3)} cm3. The holes went the wrong way or missed the " \
-                "board. The model was left unchanged."
+                "#{described} are #{expected.round(3)} cm3. The holes went the wrong " \
+                "way or missed the board. The model was left unchanged."
         end
-        dowels.zip(dowel_boxes).each do |dowel, box|
-          at = world_bounds_cm(dowel)
-          next if (0..2).all? { |i| (at[:min][i] - box[:min][i]).abs < 1e-3 && (at[:max][i] - box[:max][i]).abs < 1e-3 }
-          raise "A dowel came out at #{at[:min].map { |v| v.round(3) }}-" \
-                "#{at[:max].map { |v| v.round(3) }} rather than in its holes at " \
-                "#{box[:min].map { |v| v.round(3) }}-#{box[:max].map { |v| v.round(3) }}. " \
-                "The model was left unchanged."
+        [[dowels, dowel_boxes, "dowel"], [plugs, plug_boxes, "plug"]].each do |parts, at_boxes, what|
+          parts.zip(at_boxes).each do |part, box|
+            at = world_bounds_cm(part)
+            next if (0..2).all? { |i| (at[:min][i] - box[:min][i]).abs < 1e-3 && (at[:max][i] - box[:max][i]).abs < 1e-3 }
+            raise "A #{what} came out at #{at[:min].map { |v| v.round(3) }}-" \
+                  "#{at[:max].map { |v| v.round(3) }} rather than in its holes at " \
+                  "#{box[:min].map { |v| v.round(3) }}-#{box[:max].map { |v| v.round(3) }}. " \
+                  "The model was left unchanged."
+          end
         end
 
         model.commit_operation if own
         committed = true
 
         dowel_cm3 = (area * length).round(3)
-        {
-          success: true,
-          result: {
-            joint: name,
-            axis: AXIS_NAMES[axis],
-            across: AXIS_NAMES[across],
-            count: count,
-            diameter_cm: diameter,
-            through_first: through,
-            depth_into_first_cm: depth1.round(3),
-            depth_into_second_cm: depth2.round(3),
-            dowels: { definition: definition.name, length_cm: length.round(3),
-                      volume_cm3: dowel_cm3, ids: dowels.map(&:entityID) },
-            boards: [[a, "board1", before_a, after_a], [b, "board2", before_b, after_b]].map { |board, role, before, after|
-              summary = { id: board.entityID, role: role,
-                          removed_cm3: (before[:volume_cm3] - after[:volume_cm3]).round(3),
-                          manifold: after[:manifold], volume_cm3: after[:volume_cm3] }
-                        .merge(shared_edit_result(board, shared[board.entityID]))
-              params["verbose"] == true ? summary.merge(before: before, after: after) : summary
-            }
+        result = {
+          joint: name,
+          axis: AXIS_NAMES[axis],
+          across: AXIS_NAMES[across],
+          count: count,
+          diameter_cm: diameter,
+          through_first: through,
+          depth_into_first_cm: depth1.round(3),
+          depth_into_second_cm: depth2.round(3),
+          dowels: { definition: definition.name, length_cm: length.round(3),
+                    volume_cm3: dowel_cm3, ids: dowels.map(&:entityID) },
+          boards: [[a, "board1", before_a, after_a], [b, "board2", before_b, after_b]].map { |board, role, before, after|
+            summary = { id: board.entityID, role: role,
+                        removed_cm3: (before[:volume_cm3] - after[:volume_cm3]).round(3),
+                        manifold: after[:manifold], volume_cm3: after[:volume_cm3] }
+                      .merge(shared_edit_result(board, shared[board.entityID]))
+            params["verbose"] == true ? summary.merge(before: before, after: after) : summary
           }
         }
+        if plugged
+          result[:plugs] = { definition: plug_definition.name, diameter_cm: plug_diameter,
+                             depth_cm: plug_depth, volume_cm3: (plug_area * plug_depth).round(3),
+                             ids: plugs.map(&:entityID) }
+        end
+        { success: true, result: result }
       ensure
         fail_operation(model, own, name) unless committed
       end
@@ -4056,8 +4126,8 @@ module SU_MCP
     # One definition per size, so cut_list counts the dowels together and a
     # later joint with the same dowels reuses it. Drawn standing on its own
     # origin, centred on it, as the same polygon the holes are bored with.
-    def dowel_definition(model, diameter_cm, length_cm)
-      label = "Dowel #{cut_list_number((diameter_cm * 10).round(2))}x" \
+    def dowel_definition(model, diameter_cm, length_cm, kind = "Dowel")
+      label = "#{kind} #{cut_list_number((diameter_cm * 10).round(2))}x" \
               "#{cut_list_number((length_cm * 10).round(2))}mm"
       definition = model.definitions[label]
       if definition && definition.entities.length > 0
@@ -4065,7 +4135,7 @@ module SU_MCP
         size = [bb.width, bb.height, bb.depth].map { |v| v.to_f * 2.54 }
         return definition if size.zip([diameter_cm, diameter_cm, length_cm]).all? { |s, w| (s - w).abs < 1e-3 }
         raise "A definition named '#{label}' already exists and is not a " \
-              "#{diameter_cm} cm by #{length_cm.round(3)} cm dowel. Rename it first."
+              "#{diameter_cm} cm by #{length_cm.round(3)} cm #{kind.downcase}. Rename it first."
       end
       definition ||= model.definitions.add(label)
 

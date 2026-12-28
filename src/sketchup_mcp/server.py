@@ -29,7 +29,7 @@ logger = logging.getLogger("SketchupMCPServer")
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 18
+PROTOCOL = 19
 
 # The extension's error code when a request outlasts its time limit.
 ERR_TIMEOUT = -32001
@@ -830,6 +830,8 @@ def create_dowel_joint(
     depth_into_first: Optional[float] = None,
     through_first: bool = False,
     across: Optional[str] = None,
+    plug_diameter: Optional[float] = None,
+    plug_depth: Optional[float] = None,
     verbose: bool = False,
     all_instances: bool = False,
     make_unique: bool = False,
@@ -857,6 +859,11 @@ def create_dowel_joint(
         across:     "x", "y" or "z" -- the axis the dowels are spaced along.
                     Defaults to the wider of the two axes of the shared face;
                     they are centred on the other.
+        plug_diameter, plug_depth: in CENTIMETRES, both or neither. Counterbore
+                    board1's outer face over each blind dowel and fill it
+                    with a flush plug. The plug must be wider than the dowel
+                    and its counterbore must not reach the dowel hole. Not
+                    with through_first.
         verbose:    also return each board's full stats before and after.
         all_instances, make_unique: for a board that is one instance of a
                     shared component -- see cut_pocket. all_instances is
@@ -866,14 +873,17 @@ def create_dowel_joint(
 
     The dowels are instances of one definition per size, named like
     "Dowel 8x40mm", so cut_list counts them and later joints reuse it.
+    Plugs likewise, named like "Dowel plug 10x5mm", so they can be given a
+    contrasting material and are listed apart.
 
     Works without SketchUp Pro. Verified before commit: each board loses
     exactly its holes and each dowel sits exactly in its pair, so the dowels
     and bored boards together come to the boards before. Otherwise nothing
     is changed.
 
-    Returns the dowels' definition, length and ids, and each board's
-    removed_cm3, manifold and volume_cm3.
+    Returns the dowels' definition, length and ids, the plugs' definition
+    and ids when asked for, and each board's removed_cm3, manifold and
+    volume_cm3.
     """
     args: Dict[str, Any] = {
         "board1_id": board1_id,
@@ -888,6 +898,10 @@ def create_dowel_joint(
         args["through_first"] = True
     if across is not None:
         args["across"] = across
+    if plug_diameter is not None:
+        args["plug_diameter"] = plug_diameter
+    if plug_depth is not None:
+        args["plug_depth"] = plug_depth
     if verbose:
         args["verbose"] = True
     _shared_edit_args(args, all_instances, make_unique)
