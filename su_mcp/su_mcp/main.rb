@@ -1751,6 +1751,32 @@ module SU_MCP
       face.pushpull(depth_inches * inward)
     end
 
+    # Draw a cut profile on a face of a solid, returning the face it makes.
+    #
+    # The points must run the same way round as the face they lie on. When they
+    # ran the other way and the profile shared one edge with the face, SketchUp
+    # laid the new face on top instead of splitting the old one, and pushing it
+    # in left the solid open.
+    def draw_profile(entities, points)
+      host = entities.grep(Sketchup::Face).find do |face|
+        points.all? { |p| p.distance_to_plane(face.plane).abs < 0.001 }
+      end
+      points = points.reverse if host && (host.normal % winding_normal(points)) < 0
+      entities.add_face(points)
+    end
+
+    # The way a loop of points faces, by the right-hand rule.
+    def winding_normal(points)
+      sum = [0.0, 0.0, 0.0]
+      points.each_with_index do |p, i|
+        q = points[(i + 1) % points.length]
+        sum[0] += (p.y - q.y) * (p.z + q.z)
+        sum[1] += (p.z - q.z) * (p.x + q.x)
+        sum[2] += (p.x - q.x) * (p.y + q.y)
+      end
+      Geom::Vector3d.new(sum[0], sum[1], sum[2])
+    end
+
     # Cut a prismatic pocket into a solid by drawing a profile on one of its
     # faces and pushing inward -- exactly the gesture a person uses in SketchUp.
     #
@@ -1794,7 +1820,7 @@ module SU_MCP
       # detached slab rather than cutting.
       pts = points.map { |p| world_cm_to_local(target, p) }
 
-      face = entities.add_face(pts)
+      face = draw_profile(entities, pts)
       raise "Could not create a face from those points -- they must be coplanar " \
             "and describe a non-degenerate profile" unless face
 
@@ -2394,7 +2420,7 @@ module SU_MCP
     # the caller wraps the whole set in a single abortable operation.
     def apply_joint_cut(entity, points_world_cm, depth_cm)
       entities = entity.is_a?(Sketchup::Group) ? entity.entities : entity.definition.entities
-      face = entities.add_face(points_world_cm.map { |p| world_cm_to_local(entity, p) })
+      face = draw_profile(entities, points_world_cm.map { |p| world_cm_to_local(entity, p) })
       raise "Could not create a cut profile on ##{entity.entityID}: the " \
             "profile must be coplanar and lie on one face of the board." unless face
       pushpull_into(face, entities, depth_cm / 2.54)
