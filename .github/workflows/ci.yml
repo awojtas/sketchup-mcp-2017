@@ -56,6 +56,9 @@ jobs:
       - name: Shared definition tests
         run: ruby tests/test_shared_definitions.rb
 
+      - name: Groove and rebate tests
+        run: ruby tests/test_grooves.rb
+
       - name: Inspection tool tests
         run: ruby tests/test_inspection.rb
 

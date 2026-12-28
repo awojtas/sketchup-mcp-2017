@@ -511,6 +511,10 @@ module SU_MCP
           boolean_operation(args)
         when "cut_pocket"
           cut_pocket(args)
+        when "cut_groove"
+          cut_groove(args)
+        when "cut_rebate"
+          cut_rebate(args)
         when "chamfer_edges"
           chamfer_edges(args)
         when "fillet_edges"
@@ -2267,15 +2271,18 @@ module SU_MCP
     # Only handles prismatic cuts from a planar face. Anything needing genuine
     # CSG (cutting with an arbitrary solid, angled or curved intersections)
     # still needs solid_op and therefore Pro.
-    def cut_pocket(params)
+    #
+    # tool is the name the caller used, for cut_groove and cut_rebate, so a
+    # failure inside a transaction is reported against it.
+    def cut_pocket(params, tool = "cut_pocket")
       own = nil
       committed = false
       model = Sketchup.active_model
       raise "No active model" unless model
 
-      reject_unknown_params!(params, %w[id points depth all_instances make_unique], "cut_pocket")
+      reject_unknown_params!(params, %w[id points depth all_instances make_unique], tool)
       target = resolve_solid(model, params["id"], "target")
-      shared = shared_edit_plan(target, params, "cut_pocket")
+      shared = shared_edit_plan(target, params, tool)
       points = params["points"]
       unless points.is_a?(Array) && points.length >= 3
         raise "points must be an array of at least 3 [x, y, z] coordinates in cm, " \
@@ -2290,7 +2297,7 @@ module SU_MCP
       # Wrap the whole cut so a failed one is a no-op. Detecting a bad result
       # and then leaving it in the model -- telling the caller to run undo_last
       # -- makes the caller clean up after us.
-      own = begin_operation(model, "MCP cut_pocket")
+      own = begin_operation(model, "MCP #{tool}")
       shared = apply_shared_edit_plan(target, shared)
       entities = target.is_a?(Sketchup::Group) ? target.entities : target.definition.entities
 
@@ -2339,7 +2346,134 @@ module SU_MCP
     ensure
       # Any raise above -- profile off the surface, cut removed nothing,
       # non-manifold result -- rolls back instead of leaving debris behind.
-      fail_operation(model, own, "cut_pocket") unless committed
+      fail_operation(model, own, tool) unless committed
+    end
+
+    # cut_groove({ "id": 12, "face": "+z", "along": "x", "offset": 1.2,
+    #              "width": 0.6, "depth": 0.6 })
+    # cut_rebate({ "id": 12, "face": "+x", "edge": "+y", "width": 1.2,
+    #              "depth": 0.6 })
+    #
+    # The commonest casework cuts, named by face and edge rather than by a
+    # profile worked out by hand. Both build the rectangle on the face from the
+    # part's world bounds and hand it to cut_pocket, so they share its
+    # push/pull path, its rollback and its handling of shared components.
+    # A rebate is a groove at offset 0 from the edge it runs along.
+    def cut_groove(params)
+      reject_unknown_params!(params, %w[id face along offset from_edge width depth
+                                        start end all_instances make_unique], "cut_groove")
+      face = named_side(params["face"], "face")
+      along = named_axis(params["along"], "along")
+      if along == face[0]
+        raise "cut_groove: along must lie in the face -- a groove on " \
+              "#{params['face']} runs along one of the other two axes"
+      end
+      cross = 3 - face[0] - along
+      from = params["from_edge"].nil? ? [cross, :min] : named_side(params["from_edge"], "from_edge")
+      unless from[0] == cross
+        raise "cut_groove: from_edge names the side of the face the offset is " \
+              "measured from, so it must be on the #{AXIS_NAMES[cross]} axis " \
+              "(-#{AXIS_NAMES[cross]} or +#{AXIS_NAMES[cross]})"
+      end
+      raise "cut_groove: offset is required (cm)" if params["offset"].nil?
+      cut_channel(params, "cut_groove", face, along, from, params["offset"].to_f)
+    end
+
+    def cut_rebate(params)
+      reject_unknown_params!(params, %w[id face edge width depth start end
+                                        all_instances make_unique], "cut_rebate")
+      face = named_side(params["face"], "face")
+      edge = named_side(params["edge"], "edge")
+      if edge[0] == face[0]
+        raise "cut_rebate: edge names the side of the face the rebate runs " \
+              "along, so it must be on another axis than the face"
+      end
+      cut_channel(params, "cut_rebate", face, 3 - face[0] - edge[0], edge, 0.0)
+    end
+
+    # face and from are [axis, :min or :max]. Everything here is world cm, the
+    # same space measure's bounds are in.
+    def cut_channel(params, tool, face, along, from, offset)
+      model = Sketchup.active_model
+      raise "No active model" unless model
+      target = resolve_solid(model, params["id"], "target")
+
+      # The profile is drawn on the face of the world bounds, which is only a
+      # face of the part while the part is square to the world axes.
+      t = target.transformation
+      unless [t.xaxis, t.yaxis, t.zaxis].all? { |v| [v.x, v.y, v.z].count { |c| c.abs > 1e-6 } == 1 }
+        raise "#{tool}: ##{target.entityID} is rotated off the world axes, so its " \
+              "faces are not where its bounds say. Use cut_pocket with a profile " \
+              "on the face instead."
+      end
+
+      width = params["width"].to_f
+      depth = params["depth"].to_f
+      raise "#{tool}: width must be greater than 0 (cm)" unless width > 0
+      raise "#{tool}: depth must be greater than 0 (cm)" unless depth > 0
+      raise "#{tool}: offset must not be negative (cm)" if offset < 0
+
+      box = world_bounds_cm(target)
+      cross = from[0]
+      thickness = box[:max][face[0]] - box[:min][face[0]]
+      breadth = box[:max][cross] - box[:min][cross]
+      length = box[:max][along] - box[:min][along]
+
+      unless depth < thickness - 1e-3
+        raise "#{tool}: depth #{depth} cm reaches through the part, which is " \
+              "#{thickness.round(3)} cm thick on the #{AXIS_NAMES[face[0]]} axis"
+      end
+      unless offset + width <= breadth + 1e-3
+        raise "#{tool}: offset #{offset} + width #{width} cm runs off the face, " \
+              "which is #{breadth.round(3)} cm across on the #{AXIS_NAMES[cross]} axis"
+      end
+
+      start = params["start"].nil? ? 0.0 : params["start"].to_f
+      stop = params["end"].nil? ? length : params["end"].to_f
+      unless start >= 0 && stop <= length + 1e-3 && start < stop
+        raise "#{tool}: start and end are measured from the -#{AXIS_NAMES[along]} " \
+              "end of the part, and must satisfy 0 <= start < end <= " \
+              "#{length.round(3)} (cm)"
+      end
+
+      across = if from[1] == :min
+                 [box[:min][cross] + offset, box[:min][cross] + offset + width]
+               else
+                 [box[:max][cross] - offset - width, box[:max][cross] - offset]
+               end
+      across = [[across[0], box[:min][cross]].max, [across[1], box[:max][cross]].min]
+      run = [box[:min][along] + start, box[:min][along] + [stop, length].min]
+
+      corners = [[run[0], across[0]], [run[1], across[0]], [run[1], across[1]], [run[0], across[1]]]
+      points = corners.map do |a, c|
+        p = [0.0, 0.0, 0.0]
+        p[face[0]] = box[face[1]][face[0]]
+        p[along] = a
+        p[cross] = c
+        p
+      end
+
+      pocket = { "id" => params["id"], "points" => points, "depth" => depth }
+      %w[all_instances make_unique].each { |k| pocket[k] = params[k] if params.key?(k) }
+      response = cut_pocket(pocket, tool)
+      response[:result][:profile_cm] = points.map { |p| p.map { |v| v.round(3) } }
+      response
+    end
+
+    # "+x" -> [0, :max]. A face or edge of a part, named by its outward side.
+    def named_side(value, label)
+      key = value.to_s.downcase.strip
+      axis = AXIS_NAMES.index(key[1..-1].to_s)
+      unless %w[+ -].include?(key[0]) && axis
+        raise "#{label} must be one of +x, -x, +y, -y, +z, -z, got #{value.inspect}"
+      end
+      [axis, key[0] == "+" ? :max : :min]
+    end
+
+    def named_axis(value, label)
+      axis = AXIS_NAMES.index(value.to_s.downcase.strip.sub(/\A[-+]/, ""))
+      raise "#{label} must be one of x, y, z, got #{value.inspect}" unless axis
+      axis
     end
 
     # Solid (boolean) operations.

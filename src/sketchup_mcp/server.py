@@ -1394,6 +1394,83 @@ def cut_pocket(ctx: Context, id: int, points: List[List[float]], depth: float,
     return _call(ctx, "cut_pocket", args)
 
 
+@mcp.tool()
+def cut_groove(ctx: Context, id: int, face: str, along: str, offset: float,
+               width: float, depth: float, from_edge: Optional[str] = None,
+               start: Optional[float] = None, end: Optional[float] = None,
+               all_instances: bool = False, make_unique: bool = False) -> str:
+    """Cut a groove (dado, housing, panel groove) into one face of a part.
+
+    The profile is worked out from the part's bounds and cut by cut_pocket, so
+    no coordinates are needed and it works on Make.
+
+    Args:
+        id:        entityID of the part (a group or component instance).
+        face:      the face to cut into: "+x", "-x", "+y", "-y", "+z" or "-z".
+        along:     the axis the groove runs along, "x", "y" or "z" -- one of
+                   the two lying in the face.
+        offset:    distance in CENTIMETRES from from_edge to the near side of
+                   the groove.
+        width:     width of the groove across the face, in centimetres.
+        depth:     how far it cuts in from the face, in centimetres.
+        from_edge: the side of the face offset is measured from: the third
+                   axis, signed, e.g. "-y" or "+y" for a groove on "+z" running
+                   along "x". Defaults to the negative side.
+        start, end: for a stopped groove, where it starts and ends, in
+                   centimetres from the negative end of the part along `along`.
+                   Default: the full length.
+        all_instances, make_unique: for one instance of a shared component --
+                   see cut_pocket.
+
+    The part must be square to the world axes. The result is cut_pocket's,
+    plus profile_cm, the rectangle that was cut.
+    """
+    args = {"id": id, "face": face, "along": along, "offset": offset,
+            "width": width, "depth": depth}
+    if from_edge is not None:
+        args["from_edge"] = from_edge
+    if start is not None:
+        args["start"] = start
+    if end is not None:
+        args["end"] = end
+    _shared_edit_args(args, all_instances, make_unique)
+    return _call(ctx, "cut_groove", args)
+
+
+@mcp.tool()
+def cut_rebate(ctx: Context, id: int, face: str, edge: str, width: float,
+               depth: float, start: Optional[float] = None,
+               end: Optional[float] = None, all_instances: bool = False,
+               make_unique: bool = False) -> str:
+    """Cut a rebate (rabbet) along an edge of a part.
+
+    Args:
+        id:    entityID of the part (a group or component instance).
+        face:  the face the rebate is cut down into: "+x", "-x", "+y", "-y",
+               "+z" or "-z". depth is measured square to it.
+        edge:  which edge of that face it runs along, named by the side it is
+               on, e.g. "+y" for the back edge of a "+x" face. It runs along
+               the remaining axis.
+        width: how far the rebate reaches in from the edge across the face, in
+               CENTIMETRES.
+        depth: how far it cuts down from the face, in centimetres.
+        start, end: for a stopped rebate, where it starts and ends, in
+               centimetres from the negative end of the part along the run.
+               Default: the full length.
+        all_instances, make_unique: for one instance of a shared component --
+               see cut_pocket.
+
+    The same as cut_groove at offset 0 from the edge, with the same limits.
+    """
+    args = {"id": id, "face": face, "edge": edge, "width": width, "depth": depth}
+    if start is not None:
+        args["start"] = start
+    if end is not None:
+        args["end"] = end
+    _shared_edit_args(args, all_instances, make_unique)
+    return _call(ctx, "cut_rebate", args)
+
+
 def _shared_edit_args(args: dict, all_instances: bool, make_unique: bool) -> None:
     if all_instances:
         args["all_instances"] = True

@@ -22,6 +22,9 @@ module Geom
     def initialize(offset); @offset = offset; end
     def self.translation(vector); new([vector.x, vector.y, vector.z]); end
     def origin; Struct.new(:x, :y, :z).new(*@offset); end
+    def xaxis; Vector3d.new(1, 0, 0); end
+    def yaxis; Vector3d.new(0, 1, 0); end
+    def zaxis; Vector3d.new(0, 0, 1); end
   end
 end
 
