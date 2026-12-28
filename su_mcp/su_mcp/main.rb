@@ -40,7 +40,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 10
+    PROTOCOL = 11
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
