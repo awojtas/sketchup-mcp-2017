@@ -1085,7 +1085,7 @@ def eval_ruby(
     script needn't re-implement it. Lengths are cm, or mm with `units: "mm"`;
     parts are entities or entityIDs, and each call returns entities:
     `part(name, position, size, type:, material:, component:)`,
-    `bore(part, centre, normal, diameter, depth)`, `pocket(part, points,
+    `bore(part, centre, normal, diameter, depth, through:)`, `pocket(part, points,
     depth)`, `mortise_tenon(mortise, tenon, width:, height:, across:)`,
     `dovetail(tail, pin, tails:, angle:, across:)`, `finger_joint(a, b,
     fingers:, across:)`, `instance(definition, position, rotation:, mirror:,
@@ -1589,6 +1589,46 @@ def cut_rebate(ctx: Context, id: int, face: str, edge: str, width: float,
         args["end"] = end
     _shared_edit_args(args, all_instances, make_unique)
     return _call(ctx, "cut_rebate", args)
+
+
+@mcp.tool()
+def cut_hole(ctx: Context, id: int, centre: List[float], normal: List[float],
+             diameter: float, depth: Optional[float] = None, through: bool = False,
+             segments: Optional[int] = None, all_instances: bool = False,
+             make_unique: bool = False) -> str:
+    """Bore a round hole -- dowel, peg, bolt, cable -- into a face of a part.
+
+    No ring of points to work out: the circle is drawn on the face and cut by
+    cut_pocket, so it works on Make.
+
+    Args:
+        id:       entityID of the part (a group or component instance).
+        centre:   the hole's centre [x, y, z] in CENTIMETRES, world space, on
+                  the face to bore into.
+        normal:   that face's normal, e.g. [0, 0, 1] for a top face. Its sign
+                  doesn't matter: the hole always goes into the part.
+        diameter: in centimetres.
+        depth:    how far in, in centimetres. Must stop short of the far side.
+        through:  bore right through to the far side instead of to a depth,
+                  which must then be a parallel face the circle lies wholly on.
+        segments: sides of the polygon the circle is drawn as. Default 24.
+        all_instances, make_unique: for one instance of a shared component --
+                  see cut_pocket.
+
+    Refused, with nothing cut, when the circle isn't wholly on one face --
+    running off its edge into a rounded corner or past a step -- naming the
+    face and how far it overhangs. The result is cut_pocket's (removed_cm3,
+    instances_affected), plus centre_cm, diameter_cm and through.
+    """
+    args = {"id": id, "centre": centre, "normal": normal, "diameter": diameter}
+    if depth is not None:
+        args["depth"] = depth
+    if through:
+        args["through"] = True
+    if segments is not None:
+        args["segments"] = segments
+    _shared_edit_args(args, all_instances, make_unique)
+    return _call(ctx, "cut_hole", args)
 
 
 def _shared_edit_args(args: dict, all_instances: bool, make_unique: bool) -> None:

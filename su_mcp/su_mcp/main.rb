@@ -515,6 +515,8 @@ module SU_MCP
           cut_groove(args)
         when "cut_rebate"
           cut_rebate(args)
+        when "cut_hole"
+          cut_hole(args)
         when "chamfer_edges"
           chamfer_edges(args)
         when "fillet_edges"
@@ -2629,6 +2631,167 @@ module SU_MCP
       axis = AXIS_NAMES.index(value.to_s.downcase.strip.sub(/\A[-+]/, ""))
       raise "#{label} must be one of x, y, z, got #{value.inspect}" unless axis
       axis
+    end
+
+    # cut_hole({ "id": 12, "centre": [30, 2, 8], "normal": [0, 0, 1],
+    #            "diameter": 0.8, "depth": 3.7 })
+    #
+    # A round hole -- dowel, peg, bolt, cable -- without working out the ring
+    # of points. The circle is checked against the face it is drawn on before
+    # anything is cut: one that runs off the face's edge, into a rounded
+    # corner or past a step, forms no closed face, so there is nothing to
+    # push. through: true bores to the far side, which must be a parallel face
+    # the whole circle lies on, or push/pull can't open it. The ring is then
+    # cut by cut_pocket, so it shares its push/pull path, rollback and
+    # handling of shared components.
+    #
+    # Everything here is world inches, as hole_faces gives the faces.
+    def cut_hole(params)
+      tool = "cut_hole"
+      reject_unknown_params!(params, %w[id centre normal diameter depth through segments
+                                        all_instances make_unique], tool)
+      model = Sketchup.active_model
+      raise "No active model" unless model
+      target = resolve_solid(model, params["id"], "target")
+
+      centre = params["centre"]
+      unless centre.is_a?(Array) && centre.length == 3 && centre.all? { |v| v.is_a?(Numeric) }
+        raise "#{tool}: centre must be [x, y, z] in cm, on the face to bore into, got #{centre.inspect}"
+      end
+      normal = params["normal"]
+      unless normal.is_a?(Array) && normal.length == 3 && normal.all? { |v| v.is_a?(Numeric) } &&
+             vdot(normal, normal) > 0
+        raise "#{tool}: normal must be a non-zero [x, y, z] square to the face, got #{normal.inspect}"
+      end
+      diameter = params["diameter"]
+      unless diameter.is_a?(Numeric) && diameter > 0
+        raise "#{tool}: diameter must be greater than 0 (cm), got #{diameter.inspect}"
+      end
+      segments = params["segments"].nil? ? ROUND_SEGMENTS : params["segments"]
+      unless segments.is_a?(Integer) && segments >= 6 && segments <= 96
+        raise "#{tool}: segments must be a whole number from 6 to 96, got #{segments.inspect}"
+      end
+      through = params["through"] == true
+      raise "#{tool}: pass depth or through, not both" if through && !params["depth"].nil?
+      unless through || (params["depth"].is_a?(Numeric) && params["depth"] > 0)
+        raise "#{tool}: depth must be greater than 0 (cm), or pass through: true"
+      end
+
+      c = centre.map { |v| v / 2.54 }
+      n = normal.map { |v| v / Math.sqrt(vdot(normal, normal)) }
+      r = diameter / 2.0 / 2.54
+      faces = hole_faces(target)
+
+      on_plane = lambda { |f| (0..2).map { |k| c[k] - f[:normal][k] * (vdot(f[:normal], c) - f[:d]) } }
+      host = faces.find do |f|
+        vdot(f[:normal], n).abs > 1 - 1e-6 && (vdot(f[:normal], c) - f[:d]).abs < SOLID_TOLERANCE &&
+          f[:contains].call(on_plane.call(f))
+      end
+      unless host
+        raise "#{tool}: centre #{centre.inspect} cm is not on a face of ##{target.entityID} " \
+              "square to #{normal.inspect}. Give a point on the face to bore into, as " \
+              "measure's bounds give it."
+      end
+      c = on_plane.call(host)
+      refuse_hole_overhang(tool, host, c, r, diameter, "runs")
+
+      inward = host[:normal].map { |v| -v }
+      far = hole_far_side(faces, host, c, inward)
+      if through
+        unless far && vdot(far[:face][:normal], n).abs > 1 - 1e-6
+          raise "#{tool}: through needs a far side parallel to the face, and " \
+                "##{target.entityID} has none behind #{centre.inspect} cm. Give a depth instead."
+        end
+        exit_point = (0..2).map { |k| c[k] + inward[k] * far[:distance] }
+        refuse_hole_overhang(tool, far[:face], exit_point, r, diameter, "would come out")
+        depth = far[:distance] * 2.54
+      else
+        depth = params["depth"].to_f
+        if far && depth / 2.54 >= far[:distance] - SOLID_TOLERANCE
+          raise "#{tool}: depth #{depth} cm reaches the far side, " \
+                "#{(far[:distance] * 2.54).round(3)} cm in from the face. Pass " \
+                "through: true for a hole right through, or a shallower depth."
+        end
+      end
+
+      u = vcross(host[:normal], host[:normal][2].abs < 0.9 ? [0.0, 0.0, 1.0] : [1.0, 0.0, 0.0])
+      u = u.map { |v| v / Math.sqrt(vdot(u, u)) }
+      v = vcross(host[:normal], u)
+      points = (0...segments).map do |i|
+        a = 2 * Math::PI * i / segments
+        (0..2).map { |k| (c[k] + r * (Math.cos(a) * u[k] + Math.sin(a) * v[k])) * 2.54 }
+      end
+
+      pocket = { "id" => params["id"], "points" => points, "depth" => depth }
+      %w[all_instances make_unique].each { |k| pocket[k] = params[k] if params.key?(k) }
+      response = cut_pocket(pocket, tool)
+      response[:result].merge!(centre_cm: c.map { |x| (x * 2.54).round(3) },
+                               diameter_cm: diameter, through: through)
+      response
+    end
+
+    # The faces of a part as cut_hole reads them, in world inches: outward
+    # normal, plane offset and edges, and whether a point lies on the face --
+    # inside it or on its rim, not off its edge or in a hole through it.
+    def hole_faces(target)
+      t = target.transformation
+      inverse = t.inverse
+      on = [Sketchup::Face::PointInside, Sketchup::Face::PointOnEdge, Sketchup::Face::PointOnVertex]
+      container_entities(target).grep(Sketchup::Face).map do |f|
+        ring = f.outer_loop.vertices.map { |v| v.position.transform(t).to_a }
+        n = newell_normal(ring)
+        # A mirrored part runs the loop the other way round in world space.
+        n = n.map { |x| -x } if vdot(n, f.normal.transform(t).to_a) < 0
+        { normal: n, d: vdot(n, ring[0]),
+          edges: f.edges.map { |e| [e.start.position.transform(t).to_a, e.end.position.transform(t).to_a] },
+          contains: lambda { |p| on.include?(f.classify_point(Geom::Point3d.new(*p).transform(inverse))) } }
+      end
+    end
+
+    # The face the line from c along inward first meets, and how far in.
+    def hole_far_side(faces, host, c, inward)
+      hits = faces.map do |f|
+        next if f.equal?(host)
+        along = vdot(f[:normal], inward)
+        next if along.abs < 1e-9
+        t = (f[:d] - vdot(f[:normal], c)) / along
+        next if t <= SOLID_TOLERANCE
+        next unless f[:contains].call((0..2).map { |k| c[k] + inward[k] * t })
+        { face: f, distance: t }
+      end
+      hits.compact.min_by { |h| h[:distance] }
+    end
+
+    # Refuse a circle that doesn't lie wholly on face, saying which face and
+    # by how much it misses.
+    def refuse_hole_overhang(tool, face, c, r, diameter, verb)
+      nearest = face[:edges].map { |s, e| distance_to_segment(c, s, e) }.min
+      return if nearest - r > SOLID_TOLERANCE
+      past = r - nearest
+      miss = past > SOLID_TOLERANCE ? "#{verb} #{(past * 2.54).round(3)} cm past" : "#{verb} up to"
+      raise "#{tool}: a #{diameter} cm circle at #{c.map { |x| (x * 2.54).round(3) }.inspect} cm " \
+            "#{miss} the edge of #{hole_face_label(face)}, so it would not form a closed face to " \
+            "push. Move the centre at least #{(r * 2.54).round(3)} cm in from every edge of that " \
+            "face, or use a smaller diameter."
+    end
+
+    def hole_face_label(face)
+      n = face[:normal]
+      axis = (0..2).find { |k| n[k].abs > 1 - 1e-6 }
+      side = axis ? "#{n[axis] > 0 ? '+' : '-'}#{AXIS_NAMES[axis]}" : n.map { |x| x.round(3) }.inspect
+      pts = face[:edges].flatten(1)
+      lo = (0..2).map { |k| (pts.map { |p| p[k] }.min * 2.54).round(3) }
+      hi = (0..2).map { |k| (pts.map { |p| p[k] }.max * 2.54).round(3) }
+      "the #{side} face spanning #{lo.inspect} to #{hi.inspect} cm"
+    end
+
+    def distance_to_segment(p, s, e)
+      d = (0..2).map { |k| e[k] - s[k] }
+      w = (0..2).map { |k| p[k] - s[k] }
+      len2 = vdot(d, d)
+      t = len2 > 0 ? [[vdot(w, d) / len2, 0.0].max, 1.0].min : 0.0
+      gap = (0..2).map { |k| w[k] - d[k] * t }
+      Math.sqrt(vdot(gap, gap))
     end
 
     # Solid (boolean) operations.
@@ -5013,23 +5176,16 @@ module SU_MCP
 
       # A round hole bored into the face of part that centre lies on, normal
       # being that face's normal. Its direction doesn't matter: the cut always
-      # goes into the solid.
-      def bore(part, centre, normal, diameter, depth, units: "cm", all_instances: nil, make_unique: nil)
+      # goes into the solid. through: true instead of a depth bores right
+      # through.
+      def bore(part, centre, normal, diameter, depth = nil, through: nil, segments: nil, units: "cm",
+               all_instances: nil, make_unique: nil)
         s = scale(units)
-        unless centre.is_a?(Array) && centre.length == 3 && centre.all? { |v| v.is_a?(Numeric) }
-          raise ArgumentError, "centre must be [x, y, z], got #{centre.inspect}"
-        end
-        unless diameter.is_a?(Numeric) && diameter > 0
-          raise ArgumentError, "diameter must be greater than 0, got #{diameter.inspect}"
-        end
-        c = lengths(centre, s)
-        r = diameter * s / 2.0
-        u, v = plane_axes(normal)
-        points = (0...Server::ROUND_SEGMENTS).map do |i|
-          a = 2 * Math::PI * i / Server::ROUND_SEGMENTS
-          (0..2).map { |k| c[k] + r * (Math.cos(a) * u[k] + Math.sin(a) * v[k]) }
-        end
-        cut(part, points, length(depth, s), all_instances, make_unique)
+        normal = normal.to_a if normal.is_a?(Geom::Vector3d)
+        entity(call(:cut_hole, "id" => id_of(part), "centre" => lengths(centre, s), "normal" => normal,
+                    "diameter" => length(diameter, s), "depth" => length(depth, s), "through" => through,
+                    "segments" => segments, "all_instances" => all_instances,
+                    "make_unique" => make_unique)[:result][:id])
       end
 
       # A flat profile on a face of part, pushed into it.
@@ -5107,25 +5263,6 @@ module SU_MCP
 
       def lengths(values, s)
         values.is_a?(Array) ? values.map { |v| length(v, s) } : values
-      end
-
-      # Two unit axes spanning the plane square to normal.
-      def plane_axes(normal)
-        n = normal.to_a.map(&:to_f)
-        len = Math.sqrt(n.inject(0.0) { |sum, v| sum + v * v })
-        unless n.length == 3 && len > 0
-          raise ArgumentError, "normal must be a non-zero [x, y, z], got #{normal.inspect}"
-        end
-        n = n.map { |v| v / len }
-        helper = n[2].abs < 0.9 ? [0.0, 0.0, 1.0] : [1.0, 0.0, 0.0]
-        u = cross(n, helper)
-        ulen = Math.sqrt(u.inject(0.0) { |sum, v| sum + v * v })
-        u = u.map { |v| v / ulen }
-        [u, cross(n, u)]
-      end
-
-      def cross(a, b)
-        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
       end
     end
   end

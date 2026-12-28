@@ -37,6 +37,7 @@ class << server
   def world_cm_to_local(_target, p); p; end
   def draw_profile(_entities, pts); $profile = pts; :face; end
   def pushpull_into(_face, _entities, depth); $pushed = depth; $cut_done = true; end
+  def hole_faces(_target); $faces; end
   def solid_stats(group)
     volume = $cut_done ? $after_volume : 1000.0
     { manifold: true, volume_cm3: volume, bounds_cm: { min: [0, 0, 0], max: [10, 10, 10] } }
@@ -64,9 +65,10 @@ check("part: millimetres", rail && (rail.bounds.width - 60 / 2.54).abs < 1e-9 &&
 err = script(server, 'SU_MCP::Build.part("Rail", [0, 0, 0], [1, 1, 1], units: "in")')
 check("part: units other than cm and mm are refused", err.to_s.include?('"cm" or "mm"'), err.inspect)
 
-# A bore: a round profile on the face, pushed in by cut_pocket.
+# A bore: cut_hole's round profile on the face, pushed in by cut_pocket.
 model = fresh_model
 $cut_done = false
+$faces = hole_box([0, 0, 0], [60, 4, 8])
 script(server, <<-RUBY)
   b = SU_MCP::Build
   rail = b.part("Rail", [0, 0, 0], [60, 4, 8])
@@ -82,13 +84,30 @@ check("bore: still one operation",
 
 model = fresh_model
 $cut_done = false
+$faces = [hole_face([1, 1, 0], [[-10, 30, 0], [30, -10, 0], [30, -10, 40], [-10, 30, 40]])]
 script(server, 'r = SU_MCP::Build.part("Side", [0, 0, 0], [2, 40, 40]); SU_MCP::Build.bore(r, [0, 20, 20], [1, 1, 0], 1, 1)')
 on_plane = $profile && $profile.all? { |p| (p[0] + p[1] - 20).abs < 1e-9 }
 check("bore: an oblique face's plane", on_plane, $profile.inspect)
 
+model = fresh_model
+$cut_done = false
+$pushed = nil
+$faces = hole_box([0, 0, 0], [60, 4, 8])
+script(server, 'r = SU_MCP::Build.part("Rail", [0, 0, 0], [60, 4, 8]); SU_MCP::Build.bore(r, [30, 0, 4], [0, 1, 0], 0.8, through: true)')
+check("bore: through, to the far side", $pushed && ($pushed - 4 / 2.54).abs < 1e-9, $pushed.inspect)
+
+model = fresh_model
+$cut_done = false
+$profile = nil
+err = script(server, 'r = SU_MCP::Build.part("Rail", [0, 0, 0], [60, 4, 8]); SU_MCP::Build.bore(r, [30, 0.2, 8], [0, 0, 1], 0.8, 1)')
+check("bore: a circle off the face's edge is refused, as cut_hole refuses it",
+      $profile.nil? && err.to_s.include?("past the edge of the +z face") &&
+        model.operations == [[:start, "MCP eval_ruby"], [:abort]], [err, model.operations].inspect)
+
 # A failed cut undoes the whole script, once, and says so.
 model = fresh_model
 $cut_done = false
+$faces = hole_box([0, 0, 0], [60, 4, 8])
 $after_volume = 1000.0  # removed nothing: refused after the cut was made
 err = script(server, 'r = SU_MCP::Build.part("Rail", [0, 0, 0], [60, 4, 8]); SU_MCP::Build.bore(r, [30, 2, 8], [0, 0, 1], 1, 1)')
 check("failed bore: the script's operation is aborted once",
@@ -102,7 +121,7 @@ $cut_done = false
 err = script(server, 'r = SU_MCP::Build.part("Rail", [0, 0, 0], [60, 4, 8]); ' \
                      'begin; SU_MCP::Build.bore(r, [30, 2, 8], [0, 0, 1], 1, 1); rescue; end; 1')
 check("rescued failure: still reported, and the operation aborted once",
-      err.to_s.include?("cut_pocket failed") && model.operations == [[:start, "MCP eval_ruby"], [:abort]],
+      err.to_s.include?("cut_hole failed") && model.operations == [[:start, "MCP eval_ruby"], [:abort]],
       [err, model.operations].inspect)
 $after_volume = 900.0
 
