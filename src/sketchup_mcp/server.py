@@ -28,7 +28,7 @@ logger = logging.getLogger("SketchupMCPServer")
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 16
+PROTOCOL = 17
 
 # Stamped from the release tag at install time, so it can't drift from it.
 try:
@@ -793,6 +793,81 @@ def create_dovetail(
         args["verbose"] = True
     _shared_edit_args(args, all_instances, make_unique)
     return _call(ctx, "create_dovetail", args)
+
+
+@mcp.tool()
+def create_dowel_joint(
+    ctx: Context,
+    board1_id: int,
+    board2_id: int,
+    count: int,
+    diameter: float,
+    depth_into_second: float,
+    depth_into_first: Optional[float] = None,
+    through_first: bool = False,
+    across: Optional[str] = None,
+    verbose: bool = False,
+    all_instances: bool = False,
+    make_unique: bool = False,
+) -> str:
+    """Bore matching dowel holes in two butted boards and place a dowel in each.
+
+    Position the two boards FIRST so they touch face to face -- typically
+    board2's end against a face of board1 -- with no overlap and no gap.
+    Unlike the cut joints, nothing is removed from where they meet. The
+    dowels run square to the face they share.
+
+    Args:
+        board1_id:  entityID of the board bored from the shared face, either
+                    right through or to depth_into_first.
+        board2_id:  entityID of the board bored to depth_into_second.
+        count:      how many dowels, spaced evenly across the joint.
+        diameter:   dowel diameter in CENTIMETRES.
+        depth_into_second: hole depth into board2, in CENTIMETRES.
+        depth_into_first: hole depth into board1, in CENTIMETRES. Defaults to
+                    the smaller of depth_into_second and two thirds of
+                    board1's thickness along the dowels, to 0.1 mm. Not with
+                    through_first.
+        through_first: bore right through board1, so the dowel ends show
+                    flush on its outer face.
+        across:     "x", "y" or "z" -- the axis the dowels are spaced along.
+                    Defaults to the wider of the two axes of the shared face;
+                    they are centred on the other.
+        verbose:    also return each board's full stats before and after.
+        all_instances, make_unique: for a board that is one instance of a
+                    shared component -- see cut_pocket. all_instances is
+                    refused for such a board: every copy would be bored but
+                    only this joint doweled. It is accepted for boards inside
+                    a repeated component, whose dowels repeat with it.
+
+    The dowels are instances of one definition per size, named like
+    "Dowel 8x40mm", so cut_list counts them and later joints reuse it.
+
+    Works without SketchUp Pro. Verified before commit: each board loses
+    exactly its holes and each dowel sits exactly in its pair, so the dowels
+    and bored boards together come to the boards before. Otherwise nothing
+    is changed.
+
+    Returns the dowels' definition, length and ids, and each board's
+    removed_cm3, manifold and volume_cm3.
+    """
+    args: Dict[str, Any] = {
+        "board1_id": board1_id,
+        "board2_id": board2_id,
+        "count": count,
+        "diameter": diameter,
+        "depth_into_second": depth_into_second,
+    }
+    if depth_into_first is not None:
+        args["depth_into_first"] = depth_into_first
+    if through_first:
+        args["through_first"] = True
+    if across is not None:
+        args["across"] = across
+    if verbose:
+        args["verbose"] = True
+    _shared_edit_args(args, all_instances, make_unique)
+    return _call(ctx, "create_dowel_joint", args)
 
 @mcp.tool()
 def check_model(ctx: Context, limit: int = 50, max_faces: int = 4000,
