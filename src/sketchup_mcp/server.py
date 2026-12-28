@@ -267,9 +267,10 @@ class SketchupConnection:
         Send a JSON-RPC request and return the `result` field.
         Raises typed exceptions for all failure modes.
 
-        resend=False never sends the request a second time once it has gone
-        out: a call that timed out may still be running in SketchUp, and
-        sending it again would run it twice.
+        A read timeout is never retried: SketchUp has the request and is busy
+        with it or with an earlier one, and sending it again ran it twice.
+        resend=False also stops a retry after a dropped connection once the
+        request has gone out.
         """
         timeout = timeout or REQUEST_TIMEOUT
 
@@ -334,7 +335,13 @@ class SketchupConnection:
                     if attempt >= MAX_RETRIES or (sent and not resend):
                         break
                     # Busy rather than gone, so waiting as long again won't help.
-                    if not resend and isinstance(e, SketchupTimeoutError):
+                    if isinstance(e, SketchupTimeoutError):
+                        if sent and resend:
+                            last_error = SketchupTimeoutError(
+                                f"{e}. SketchUp may still be running this call, so "
+                                "check the model before sending it again."
+                            )
+                            last_error.sent = True
                         break
                     # brief backoff
                     import time
