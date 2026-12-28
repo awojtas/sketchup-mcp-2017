@@ -5,6 +5,7 @@ import socket
 import json
 import os
 import threading
+import uuid
 import logging
 from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
@@ -28,7 +29,10 @@ logger = logging.getLogger("SketchupMCPServer")
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 17
+PROTOCOL = 18
+
+# The extension's error code when a request outlasts its time limit.
+ERR_TIMEOUT = -32001
 
 # Stamped from the release tag at install time, so it can't drift from it.
 try:
@@ -257,10 +261,15 @@ class SketchupConnection:
         params: Optional[Dict[str, Any]] = None,
         request_id: Any = None,
         timeout: Optional[float] = None,
+        resend: bool = True,
     ) -> Dict[str, Any]:
         """
         Send a JSON-RPC request and return the `result` field.
         Raises typed exceptions for all failure modes.
+
+        resend=False never sends the request a second time once it has gone
+        out: a call that timed out may still be running in SketchUp, and
+        sending it again would run it twice.
         """
         timeout = timeout or REQUEST_TIMEOUT
 
@@ -279,6 +288,7 @@ class SketchupConnection:
         with self._lock:
             last_error: Optional[Exception] = None
             for attempt in range(MAX_RETRIES + 1):
+                sent = False
                 try:
                     self._ensure_connected()
                     if request["params"]["name"] != "ping":
@@ -287,16 +297,18 @@ class SketchupConnection:
                     logger.debug("→ %s (%d bytes, attempt %d)", method, len(wire), attempt + 1)
                     assert self.sock is not None
                     self.sock.sendall(wire)
+                    sent = True
                     response = self._read_until_json(timeout)
                     logger.debug("← %s (id=%s)", method, response.get("id"))
 
-                    # Reject wrong-id responses (stale retry collision)
-                    if response.get("id") not in (None, request["id"]):
+                    # Skip a stale response to an earlier request. Sending this
+                    # one again instead, as this used to, ran it a second time.
+                    while response.get("id") not in (None, request["id"]):
                         logger.warning(
                             "Discarding response with mismatched id: got %s, want %s",
                             response.get("id"), request["id"],
                         )
-                        continue  # try to read next message
+                        response = self._read_until_json(timeout)
 
                     if "error" in response:
                         err = response["error"]
@@ -315,9 +327,14 @@ class SketchupConnection:
                     raise  # application-level, don't retry
                 except (SketchupTransportError, SketchupTimeoutError) as e:
                     last_error = e
+                    # Whether SketchUp may have the request, and be running it.
+                    e.sent = sent
                     logger.warning("Attempt %d/%d failed: %s", attempt + 1, MAX_RETRIES + 1, e)
                     self.disconnect()
-                    if attempt >= MAX_RETRIES:
+                    if attempt >= MAX_RETRIES or (sent and not resend):
+                        break
+                    # Busy rather than gone, so waiting as long again won't help.
+                    if not resend and isinstance(e, SketchupTimeoutError):
                         break
                     # brief backoff
                     import time
@@ -1212,9 +1229,78 @@ def _eval_text(structured: Dict[str, Any]) -> str:
     if "inspect" in structured:
         return structured["inspect"]
     value = structured.get("value")
-    if isinstance(value, str):
+    # An empty string read as "completed with no output", the same as nil.
+    if isinstance(value, str) and value:
         return value
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+@mcp.tool()
+def run_script(
+    ctx: Context,
+    path: str = "",
+    clear: bool = False,
+    timeout_s: float = 120,
+    then: Optional[List[str]] = None,
+    result_of: Optional[str] = None,
+) -> str:
+    """Run a Ruby build script file in SketchUp as one undo step.
+
+    The edit-rebuild loop for a parametric model: edit the file, run it again.
+    It runs as eval_ruby code does, in its own scope, where `SU_MCP::Build`
+    makes parts, bores and joints; raw Ruby works in inches.
+
+    The script is one operation: it is kept if the script finishes, and undone
+    entirely if it raises or runs past timeout_s. A failure reports the error
+    class, message and the frames inside the script's own file, as
+    `path:line`.
+
+    Args:
+        path: The script's absolute path, as SketchUp's machine sees it.
+        clear: Erase the whole model, and purge the definitions only it used,
+            before running. Part of the same operation, so a failed run
+            leaves the model as it was.
+        timeout_s: Stop the script, and undo it, after this many seconds.
+        then: Checks to run after a successful build, with their defaults:
+            "cut_list" and/or "check_model". Their results come back under
+            `then`.
+        result_of: A run_id. Returns that run's record instead of running
+            anything: status ("succeeded" or "failed") and its result or
+            error. For a run whose reply was lost, such as one that outlasted
+            the connection.
+
+    Returns run_id, elapsed_s, entities (top level), parts, non_solid (how
+    many parts aren't solid, and which, as non_solid_parts), bounds_mm of
+    every face, and stdout if the script printed anything. If the reply
+    doesn't arrive in time, the error gives the run_id to fetch it with.
+    Not available inside batch.
+    """
+    if result_of is not None:
+        return _call(ctx, "run_script", {"result_of": result_of}, timeout=LONG_TIMEOUT)
+
+    run_id = uuid.uuid4().hex[:12]
+    args: Dict[str, Any] = {"path": path, "clear": clear, "timeout_s": timeout_s,
+                            "run_id": run_id}
+    if then:
+        args["then"] = then
+    # Longer than the extension allows the run and its checks, so its own
+    # time limit answers first. Never sent twice: a run that outlasts this may
+    # still be going, and a second would run it again.
+    out = _call(ctx, "run_script", args, timeout=timeout_s + (330 if then else 60), resend=False)
+    reply = json.loads(out)
+    if reply.get("kind") == "transport" and reply.get("sent"):
+        reply["error"] += (
+            f" The run may still be going in SketchUp, so don't start it again: "
+            f"fetch its result with run_script(result_of=\"{run_id}\"), which "
+            f"answers once SketchUp is free."
+        )
+        reply["run_id"] = run_id
+        return json.dumps(reply)
+    # SketchUp's own request time limit answers without the run_id.
+    if reply.get("kind") == "ruby_error" and reply.get("code") == ERR_TIMEOUT:
+        reply["error"] += f" Its record: run_script(result_of=\"{run_id}\")."
+        return json.dumps(reply)
+    return out
 
 # ──────────────────────────────────────────────────────────────────────────
 # Phase B + C: new tools (batch, undo_last, measure, snapshot,
@@ -1232,7 +1318,7 @@ def _text_of(result: Dict[str, Any]) -> str:
 
 
 def _call(ctx: Context, tool: str, args: Optional[Dict[str, Any]] = None,
-          timeout: Optional[float] = None) -> str:
+          timeout: Optional[float] = None, resend: bool = True) -> str:
     """Low-level call helper: returns JSON string of the tool response."""
     try:
         conn = get_sketchup_connection()
@@ -1241,6 +1327,7 @@ def _call(ctx: Context, tool: str, args: Optional[Dict[str, Any]] = None,
             params={"name": tool, "arguments": args or {}},
             request_id=ctx.request_id,
             timeout=timeout,
+            resend=resend,
         )
         # Prefer the structured payload if present, else the text.
         structured = result.get("structured")
@@ -1261,7 +1348,8 @@ def _call(ctx: Context, tool: str, args: Optional[Dict[str, Any]] = None,
                            "backtrace": e.backtrace, "code": e.code})
     except (SketchupTimeoutError, SketchupTransportError) as e:
         logger.error("Transport: %s", e)
-        return json.dumps({"success": False, "error": str(e), "kind": "transport"})
+        return json.dumps({"success": False, "error": str(e), "kind": "transport",
+                           "sent": getattr(e, "sent", False)})
     except Exception as e:
         logger.exception("Unexpected error in %s", tool)
         return json.dumps({"success": False, "error": str(e), "kind": "unexpected"})

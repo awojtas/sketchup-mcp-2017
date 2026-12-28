@@ -50,6 +50,7 @@ def main():
         ("a string is unquoted", {"value": 'say "hi"', "class": "String"}, 'say "hi"'),
         ("a number", {"value": 3, "class": "Integer"}, "3"),
         ("nil", {"value": None, "class": "NilClass"}, "null"),
+        ("an empty string is quoted, not nothing", {"value": "", "class": "String"}, '""'),
         ("inspect stands in when there is no value",
          {"value": None, "class": "Float", "inspect": "NaN"}, "NaN"),
     ]:

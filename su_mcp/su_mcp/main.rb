@@ -40,7 +40,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 17
+    PROTOCOL = 18
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -360,17 +360,39 @@ module SU_MCP
 
     def handle_and_respond(sock, request)
       req_id = request.is_a?(Hash) ? request["id"] : nil
+      limit = @request_timeout
       begin
-        response = Timeout::timeout(@request_timeout) { handle_jsonrpc_request(request) }
+        limit = time_limit(request)
+        response = Timeout::timeout(limit) { handle_jsonrpc_request(request) }
         send_response(sock, response)
       rescue Timeout::Error
-        warn "Request timeout (>#{@request_timeout}s)"
-        send_error(sock, req_id, ERR_TIMEOUT, "Request timed out after #{@request_timeout}s")
+        warn "Request timeout (>#{limit}s)"
+        send_error(sock, req_id, ERR_TIMEOUT, "Request timed out after #{limit}s")
       rescue StandardError => e
         error "Handler error: #{e.class}: #{e.message}"
         error e.backtrace.first(5).join("\n")
         send_error(sock, req_id, ERR_INTERNAL, e.message, backtrace: e.backtrace.first(5))
       end
+    end
+
+    # eval_ruby and run_script take a time limit of their own, and the
+    # request's would otherwise cut a longer one short at 60 s.
+    def time_limit(request)
+      return @request_timeout unless request.is_a?(Hash)
+
+      if request["command"]
+        name, args = request["command"], request["parameters"]
+      elsif request["params"].is_a?(Hash)
+        name, args = request["params"]["name"], request["params"]["arguments"]
+      end
+      args = {} unless args.is_a?(Hash)
+      own = case name
+            when "eval_ruby"
+              t = args["timeout"] || @eval_timeout
+              t + 5 if t.is_a?(Numeric)
+            when "run_script" then run_time_limit(args)
+            end
+      own.is_a?(Numeric) && own > @request_timeout ? own : @request_timeout
     end
 
     def send_response(sock, response)
@@ -543,6 +565,8 @@ module SU_MCP
           check_model(args)
         when "eval_ruby"
           eval_ruby(args)
+        when "run_script"
+          run_script(args)
         when "batch"
           batch(args)
         when "undo_last"
@@ -4252,6 +4276,11 @@ module SU_MCP
       wrap_undo     = params["wrap_undo"] != false  # default true
       undo_name     = params["undo_name"] || "MCP batch"
       stop_on_error = params["stop_on_error"] != false
+      # A batch is sent again when its reply is late, which would run a
+      # script twice, and its time limit is the request's, not the script's.
+      if calls.any? { |c| c.is_a?(Hash) && (c["tool"] || c[:tool]).to_s == "run_script" }
+        raise "run_script can't run inside a batch. Call it on its own."
+      end
 
       results = []
       model = Sketchup.active_model
@@ -5326,45 +5355,116 @@ module SU_MCP
       debug "Evaluating Ruby code (#{code.bytesize} bytes, timeout=#{timeout_s}s, wrap_undo=#{wrap_undo})"
 
       begin
-        # Evaluate inside a throwaway module so each call gets its own constant
-        # namespace. Previously this used TOPLEVEL_BINDING.dup, and constants
-        # leaked between calls -- "warning: already initialized constant E".
-        #
-        # module_eval is what does the work, not the binding: constant
-        # assignment follows lexical scope, so eval(code, some_binding) still
-        # defines constants on Object no matter which binding is passed.
-        # Top-level constants (Sketchup, Geom, Math) still resolve normally.
-        eval_scope = Module.new
-        # Without this, `def helper; end` defines an instance method on the
-        # module and calling helper(...) raises NoMethodError, because self is
-        # the module itself. extend self puts the module in its own singleton
-        # ancestry, so methods defined here are callable here. Constants stay
-        # isolated -- verified both properties.
-        eval_scope.extend(eval_scope)
-        raw_result = nil
-
-        # Capture anything the code prints. puts inside eval_ruby went to
-        # SketchUp's Ruby Console and never came back over MCP, so the obvious
-        # debugging reflex printed into a void.
-        captured = StringIO.new
-        runner = lambda do
-          previous_stdout = $stdout
-          begin
-            $stdout = captured
-            Build.with_server(self) do
-              raw_result = eval_scope.module_eval(code, "(mcp eval_ruby)", 1)
-            end
-          ensure
-            $stdout = previous_stdout
-          end
+        raw_result, printed = evaluate(code, "(mcp eval_ruby)", "eval_ruby", undo_name, timeout_s, wrap_undo)
+      rescue CodeFailed => failed
+        e = failed.error
+        if e.is_a?(Timeout::Error)
+          warn "eval_ruby timed out after #{timeout_s}s"
+          raise "Ruby evaluation timed out after #{timeout_s}s (hint: pass {\"timeout\": N} to increase)"
         end
+        error "eval_ruby error: #{e.class}: #{e.message}"
+        debug((e.backtrace || []).first(10).join("\n"))
 
-        aborted = nil
-        script_undone = nil
+        # Keep the class and the line number. Flattening everything to
+        # "divided by 0" leaves no way to locate the fault in a 40-line script
+        # except by bisecting it. Frames from the submitted code are tagged
+        # "(mcp eval_ruby)" by module_eval, so they can be picked out from the
+        # extension's own frames.
+        user_frames = (e.backtrace || []).select { |f| f.include?("(mcp eval_ruby)") }
+        location = user_frames.first ? " at #{user_frames.first.sub('(mcp eval_ruby):', 'line ')}" : ""
+        # Joined, handle_tool_call says the outer operation went.
+        undone = failed.undone_by ? " That undid everything the script had done." : ""
+
+        raise "#{e.class}: #{e.message}#{location}#{undone}"
+      end
+
+      debug "Code evaluation completed"
+
+      # Structured result. JSON.generate refuses a bare scalar at the top
+      # level, so String, boolean and numeric results -- Sketchup.version,
+      # Sketchup.is_pro?, entity counts -- all came back as value: nil even
+      # though they serialise perfectly well. Wrapping in an array proves
+      # serialisability without that restriction.
+      value_ok = begin
+        JSON.generate([raw_result])
+        true
+      rescue StandardError
+        false
+      end
+
+      # The value itself, not a pre-encoded string: the response is
+      # serialised as a whole, so callers get a typed result rather than JSON
+      # they have to parse a second time. inspect only stands in for a value
+      # that can't be serialised, and stdout only appears when something was
+      # printed; both used to ride along on every call, repeating the value.
+      data = { value: value_ok ? raw_result : nil, class: raw_result.class.name }
+      data[:stdout] = printed[0, 10_000] unless printed.empty?
+      unless value_ok
+        data[:inspect] = (raw_result.inspect[0, 10_000] rescue raw_result.to_s[0, 10_000])
+      end
+      { success: true, result: data }
+    end
+
+    # What evaluate raises: the code's own error, what it printed first, and
+    # whether the operation was undone. undone_by names the Build tool whose
+    # failure undid it. rolled_back is false only when the script rescued that
+    # failure and carried on outside the operation.
+    class CodeFailed < StandardError
+      attr_reader :error, :printed, :undone_by, :rolled_back
+      def initialize(error, printed, undone_by, rolled_back)
+        super(error.message)
+        @error, @printed, @undone_by, @rolled_back = error, printed, undone_by, rolled_back
+      end
+    end
+
+    # Runs code for eval_ruby and run_script, in a module of its own and with
+    # what it prints captured, under timeout_s. With wrap_undo it runs inside
+    # one operation that SU_MCP::Build calls join; prepare runs first, inside
+    # the same operation. Returns [value, printed], or raises CodeFailed once
+    # the operation is undone. filename is what the code's frames say.
+    def evaluate(code, filename, tool, undo_name, timeout_s, wrap_undo, prepare = nil)
+      # Evaluate inside a throwaway module so each call gets its own constant
+      # namespace. Previously this used TOPLEVEL_BINDING.dup, and constants
+      # leaked between calls -- "warning: already initialized constant E".
+      #
+      # module_eval is what does the work, not the binding: constant
+      # assignment follows lexical scope, so eval(code, some_binding) still
+      # defines constants on Object no matter which binding is passed.
+      # Top-level constants (Sketchup, Geom, Math) still resolve normally.
+      eval_scope = Module.new
+      # Without this, `def helper; end` defines an instance method on the
+      # module and calling helper(...) raises NoMethodError, because self is
+      # the module itself. extend self puts the module in its own singleton
+      # ancestry, so methods defined here are callable here. Constants stay
+      # isolated -- verified both properties.
+      eval_scope.extend(eval_scope)
+      raw_result = nil
+
+      # Capture anything the code prints. puts inside eval_ruby went to
+      # SketchUp's Ruby Console and never came back over MCP, so the obvious
+      # debugging reflex printed into a void.
+      captured = StringIO.new
+      runner = lambda do
+        previous_stdout = $stdout
+        begin
+          $stdout = captured
+          Build.with_server(self) do
+            prepare.call if prepare
+            raw_result = eval_scope.module_eval(code, filename, 1)
+          end
+        ensure
+          $stdout = previous_stdout
+        end
+      end
+
+      script_undone = nil
+      rescued_failure = false
+      begin
         Timeout::timeout(timeout_s, Timeout::Error) do
           if wrap_undo && Sketchup.active_model
             model = Sketchup.active_model
             own = nil
+            aborted = nil
             committed = false
             begin
               own = begin_operation(model, undo_name)
@@ -5373,7 +5473,7 @@ module SU_MCP
               # and the script would stop being one undo step.
               if own
                 stale, @outer_aborted = @outer_aborted, nil
-                @outer_operation = :eval_ruby
+                @outer_operation = tool.to_sym
               end
               begin
                 runner.call
@@ -5388,6 +5488,7 @@ module SU_MCP
               # Only reached when the script rescued the failure and carried on.
               if aborted
                 script_undone = nil  # this message says so itself
+                rescued_failure = true
                 raise "#{aborted} failed and aborted the script's operation, so what " \
                       "the script did before it was undone; what it did after " \
                       "rescuing that error is outside the operation."
@@ -5397,58 +5498,166 @@ module SU_MCP
             ensure
               # Joined, it can't tell what the code changed, so the outer
               # operation goes. A Build call that failed has already ended it.
-              fail_operation(model, own, "eval_ruby") unless committed || aborted
+              fail_operation(model, own, tool) unless committed || aborted
             end
           else
             runner.call
           end
         end
-
-        debug "Code evaluation completed"
-
-        # Structured result. JSON.generate refuses a bare scalar at the top
-        # level, so String, boolean and numeric results -- Sketchup.version,
-        # Sketchup.is_pro?, entity counts -- all came back as value: nil even
-        # though they serialise perfectly well. Wrapping in an array proves
-        # serialisability without that restriction.
-        value_ok = begin
-          JSON.generate([raw_result])
-          true
-        rescue StandardError
-          false
-        end
-
-        # The value itself, not a pre-encoded string: the response is
-        # serialised as a whole, so callers get a typed result rather than JSON
-        # they have to parse a second time. inspect only stands in for a value
-        # that can't be serialised, and stdout only appears when something was
-        # printed; both used to ride along on every call, repeating the value.
-        data = { value: value_ok ? raw_result : nil, class: raw_result.class.name }
-        printed = captured.string
-        data[:stdout] = printed[0, 10_000] unless printed.empty?
-        unless value_ok
-          data[:inspect] = (raw_result.inspect[0, 10_000] rescue raw_result.to_s[0, 10_000])
-        end
-        { success: true, result: data }
-      rescue Timeout::Error
-        warn "eval_ruby timed out after #{timeout_s}s"
-        raise "Ruby evaluation timed out after #{timeout_s}s (hint: pass {\"timeout\": N} to increase)"
-      rescue StandardError => e
-        error "eval_ruby error: #{e.class}: #{e.message}"
-        debug e.backtrace.first(10).join("\n")
-
-        # Keep the class and the line number. Flattening everything to
-        # "divided by 0" leaves no way to locate the fault in a 40-line script
-        # except by bisecting it. Frames from the submitted code are tagged
-        # "(mcp eval_ruby)" by module_eval, so they can be picked out from the
-        # extension's own frames.
-        user_frames = (e.backtrace || []).select { |f| f.include?("(mcp eval_ruby)") }
-        location = user_frames.first ? " at #{user_frames.first.sub('(mcp eval_ruby):', 'line ')}" : ""
-        # Joined, handle_tool_call says the outer operation went.
-        undone = script_undone ? " That undid everything the script had done." : ""
-
-        raise "#{e.class}: #{e.message}#{location}#{undone}"
+      # A syntax error, a failed require and runaway recursion aren't
+      # StandardErrors, and escaped every rescue up to the timer: no reply,
+      # and the run's record lost the error.
+      rescue StandardError, ScriptError, SystemStackError => e
+        rolled_back = wrap_undo && !Sketchup.active_model.nil? && !rescued_failure
+        raise CodeFailed.new(e, captured.string, script_undone, rolled_back)
       end
+      [raw_result, captured.string]
+    end
+
+    DEFAULT_RUN_TIMEOUT = 120  # seconds, per run_script call
+    RUN_AFTER           = 30   # seconds for the summary after a run
+    RUN_AFTER_CHECKS    = 300  # ... and for the checks in then
+    RUN_SCRIPT_THEN     = %w[cut_list check_model]
+    RUNS_KEPT           = 20   # runs whose result result_of can still fetch
+
+    # run_script({ "path": "C:/builds/sofa.rb", "clear": true, "then": ["cut_list"] })
+    # run_script({ "result_of": "<run_id>" })
+    #
+    # A build script loaded with eval_ruby's `load path` had to wrap itself in
+    # its own abort_operation, reported errors at the wrapper's line, and lost
+    # its result when it outran the client's read timeout. This runs the file
+    # as eval_ruby runs code, as one operation that a failure undoes, with
+    # frames naming the script's own file and line. Each run is kept by its
+    # run_id, so a client that gave up waiting can still fetch the result.
+    def run_script(params)
+      params ||= {}
+      reject_unknown_params!(params, %w[path clear timeout_s then run_id result_of], "run_script")
+      @runs ||= {}
+
+      if params["result_of"]
+        id = params["result_of"].to_s
+        run = @runs[id]
+        raise "run_script: no run #{id} has started since the extension's server did" unless run
+        return { success: true, result: run }
+      end
+
+      model = Sketchup.active_model
+      raise "No active model" unless model
+      path = params["path"].to_s
+      raise "run_script: path is required" if path.empty?
+      path = File.expand_path(path)
+      raise "run_script: no file at #{path}" unless File.file?(path)
+      timeout_s = (params["timeout_s"] || DEFAULT_RUN_TIMEOUT).to_f
+      raise "run_script: timeout_s must be more than 0" unless timeout_s > 0
+      chained = Array(params["then"]).map { |t| t.to_s }
+      unknown = chained - RUN_SCRIPT_THEN
+      unless unknown.empty?
+        raise "run_script: then accepts #{RUN_SCRIPT_THEN.join(', ')}, not #{unknown.join(', ')}"
+      end
+      clear = params["clear"] == true
+      if clear && (model.active_path rescue nil)
+        raise "run_script: clear can't erase the model while a group or component is " \
+              "open for editing. Close it in SketchUp first."
+      end
+
+      @run_count = (@run_count || 0) + 1
+      run_id = (params["run_id"] || "run-#{@run_count}").to_s
+      code = File.open(path, "r:bom|utf-8") { |f| f.read }
+
+      run = { run_id: run_id, path: path, status: "running" }
+      @runs.delete(run_id)
+      @runs[run_id] = run
+      @runs.delete(@runs.keys.first) while @runs.length > RUNS_KEPT
+
+      started = Time.now
+      begin
+        prepare = clear ? lambda { clear_model(model) } : nil
+        _value, printed = evaluate(code, path, "run_script", "Run #{File.basename(path)}",
+                                   timeout_s, true, prepare)
+        # Kept from here on, whatever the summary and checks do.
+        run.merge!(status: "succeeded", elapsed_s: (Time.now - started).round(3), cleared: clear)
+        run[:stdout] = printed[0, 10_000] unless printed.empty?
+        begin
+          run.merge!(run_summary(model))
+        rescue StandardError => e
+          run[:summary_error] = e.message
+        end
+        unless chained.empty?
+          run[:then] = {}
+          chained.each do |tool|
+            run[:then][tool] = begin
+              send(tool, {})[:result]
+            rescue StandardError => e
+              { error: e.message }
+            end
+          end
+        end
+        { success: true, result: run }
+      rescue CodeFailed => failed
+        e = failed.error
+        frames = (e.backtrace || []).select { |f| f.start_with?("#{path}:") }.first(5)
+        # A syntax error is raised before the script runs, so its line is only
+        # in the message.
+        if frames.empty? && e.is_a?(SyntaxError)
+          line = e.message[/^#{Regexp.escape(path)}:\d+/]
+          frames = [line] if line
+        end
+        timed_out = e.is_a?(Timeout::Error)
+        what = timed_out ? "Timed out after #{timeout_s}s" : "#{e.class}: #{e.message}"
+        # A syntax error's message already says where.
+        where = frames.first && !e.is_a?(SyntaxError) ? " at #{frames.first}" : ""
+        said = "#{what}#{where}"
+        said += "." unless said.end_with?(".")
+        kept = failed.rolled_back ? " Nothing the script did was kept." : ""
+        run.merge!(status: "failed", elapsed_s: (Time.now - started).round(3),
+                   error: { class: e.class.name, message: e.message, frames: frames,
+                            timed_out: timed_out, rolled_back: failed.rolled_back })
+        run[:stdout] = failed.printed[0, 10_000] unless failed.printed.empty?
+        error "run_script #{run_id} failed: #{what}#{where}"
+        raise "#{said}#{kept} Run #{run_id}."
+      ensure
+        # Anything evaluate didn't turn into CodeFailed, the request's own
+        # time limit among them.
+        if run[:status] == "running"
+          run[:status] = "failed"
+          run[:error] = { message: "interrupted before it finished" }
+        end
+      end
+    end
+
+    # The request's time limit for a run: the script's own, and time after it
+    # for the summary and checks, which run once the build is kept.
+    def run_time_limit(args)
+      script = args["timeout_s"] || DEFAULT_RUN_TIMEOUT
+      return nil unless script.is_a?(Numeric)
+      script + (args["then"].is_a?(Array) && !args["then"].empty? ? RUN_AFTER_CHECKS : RUN_AFTER)
+    end
+
+    # run_script's clear: everything in the model, then the definitions that
+    # only it used. One purge can leave definitions used only inside another
+    # it removed.
+    def clear_model(model)
+      model.entities.clear!
+      defs = model.definitions
+      loop do
+        before = defs.length
+        defs.purge_unused
+        break if defs.length == before
+      end
+    end
+
+    # What a run left: top-level entities, the parts and which of them aren't
+    # solid, and the overall bounds of the faces.
+    def run_summary(model)
+      s = survey(model.entities, Geom::Transformation.new)
+      non_solid = s[:parts].reject { |p| solid_part?(p) }
+      {
+        entities: model.entities.length,
+        parts: s[:parts].length,
+        non_solid: non_solid.length,
+        non_solid_parts: non_solid.first(20).map { |p| { id: p[:entity].entityID, name: part_name(p[:entity]) } },
+        bounds_mm: bounds_mm(s[:bounds])
+      }
     end
   end
 

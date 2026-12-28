@@ -53,6 +53,9 @@ jobs:
       - name: Build script API tests
         run: ruby tests/test_build_api.rb
 
+      - name: run_script tests
+        run: ruby tests/test_run_script.rb
+
       - name: Export tests
         run: ruby tests/test_export.rb
 
@@ -129,6 +132,9 @@ jobs:
 
       - name: Return value tests
         run: python3 tests/test_return_values.py
+
+      - name: run_script client tests
+        run: python3 tests/test_run_script.py
 
       - name: Byte-compile the scripts
         run: python3 -m compileall -q scripts src
