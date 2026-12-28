@@ -101,6 +101,19 @@ after = server.send(:set_material, "id" => 7, "material" => "red")[:result]
 check("material", after[:material] == { name: "red", color: [255, 0, 0] }, after[:material].inspect)
 check("position_cm", near?(after[:position_cm], [20, 0, 0]), after[:position_cm].inspect)
 
+puts "\nmeasure returns the solid state the editing tools do"
+measured = server.send(:measure, "id" => 7)[:result]
+check("manifold and volume", measured[:manifold] == true && (measured[:volume_cm3] - 1000).abs < 0.01,
+      measured.inspect)
+
+puts "\nbatch sends each result once"
+response = server.send(:handle_tool_call,
+                       "params" => { "name" => "batch",
+                                     "arguments" => { "calls" => [{ "tool" => "measure", "args" => { "id" => 7 } }] } },
+                       "id" => 1)
+entry = response[:result][:structured][:results][0]
+check("the result is the payload itself", entry[:result] == measured, entry.inspect)
+
 puts "\ndelete_component returns what it deleted"
 result = server.send(:delete_component, "id" => 7)
 deleted = result[:result]
@@ -131,6 +144,31 @@ check("stdout when something was printed", wire[:structured][:stdout] == "hi\n" 
 wire = eval_wire(server, "Float::NAN")
 check("inspect stands in for a value JSON can't hold",
       wire[:structured][:value].nil? && wire[:structured][:inspect] == "NaN", wire[:structured].inspect)
+
+puts "\ncheck_model explains only what it found"
+class OpenPart < Part
+  def manifold?; false; end
+  def grep(_klass); [:face] * 4; end
+end
+loose = []
+model.define_singleton_method(:entities) { loose }
+def server.each_world_face(_model); []; end
+def notes(result)
+  [result[:coplanar_overlaps], result[:open_shells]].flat_map { |c| c.keys.grep(/note/) }
+end
+
+clean = server.send(:check_model, {})[:result]
+check("clean: no notes", notes(clean).empty?, notes(clean).inspect)
+wire = { success: true, result: clean }.to_json
+check("clean: under 300 bytes", wire.bytesize < 300, "#{wire.bytesize} bytes")
+
+verbose = server.send(:check_model, "verbose" => true)[:result]
+check("verbose: every note", notes(verbose).length == 4, notes(verbose).inspect)
+
+loose << OpenPart.new
+found = server.send(:check_model, {})[:result]
+check("an open shell: its note, and only its note", notes(found) == [:note] && found[:open_shells][:note],
+      notes(found).inspect)
 
 puts "\n#{$failures.zero? ? 'ALL TESTS PASSED' : "#{$failures} FAILURE(S)"}"
 exit($failures.zero? ? 0 : 1)

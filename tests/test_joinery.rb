@@ -147,6 +147,18 @@ works("rail from the other side", MORTISE, post, [[52.2, 1.1, 30], [30, 2, 8]], 
 works("rail right through the post", MORTISE, post, [[24.2, 1.1, 30], [30, 2, 8]], "x")
 works("rail flush with the post's face", MORTISE, post, [[22, 0, 30], [30, 2, 8]], "x")
 
+puts "\nthe result summarises each board unless verbose"
+[FINGER, MORTISE, DOVETAIL].each do |tool|
+  _, _, result = joint(tool[0], tool[1], left, right)
+  board = result[:boards][0]
+  check("#{tool[0]}: no before or after", !board.key?(:before) && !board.key?(:after), board.keys.inspect)
+  check("#{tool[0]}: removed, manifold and volume",
+        board[:removed_cm3] && board[:manifold] == true && board[:volume_cm3], board.inspect)
+  _, _, result = joint(tool[0], tool[1], left, right, "verbose" => true)
+  board = result[:boards][0]
+  check("#{tool[0]}, verbose: before and after", board[:before] && board[:after], board.keys.inspect)
+end
+
 puts "\nboards that don't make a joint"
 refused("boards that never touch", FINGER, [[0, 0, 0], [10, 10, 2]], [[40, 0, 0], [10, 10, 2]])
 refused("one inside the other", FINGER, [[0, 0, 0], [40, 10, 2]], [[10, 0, 0], [10, 10, 2]])
