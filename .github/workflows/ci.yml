@@ -35,6 +35,12 @@ jobs:
       - name: Socket loop regression tests
         run: ruby tests/test_socket_loop.rb
 
+      - name: Part placement tests
+        run: ruby tests/test_placement.rb
+
+      - name: Export tests
+        run: ruby tests/test_export.rb
+
       # Catches a malformed archive layout before a tag does. SketchUp needs
       # the loader, main.rb and extension.json at the archive root; nesting
       # them one level deeper installs silently and then does nothing.
