@@ -40,7 +40,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 8
+    PROTOCOL = 9
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -838,6 +838,297 @@ module SU_MCP
       false
     end
 
+    # Two solids can share volume with no coplanar face pair at all -- a tenon
+    # 2 mm too long running into the far rail, two parts placed through each
+    # other. It measures, renders and exports as if it were right.
+    #
+    # A pair shares volume when a stretch of one's edges lies strictly inside
+    # the other, which catches an overrun however thin, or when a sample point
+    # lies strictly inside both, which catches a part duplicated in place.
+    # Contact is neither: a point on a surface is not inside, so an edge lying
+    # along the other part's face, or parts meeting face to face, never count.
+    SOLID_TOLERANCE = 1e-3            # inches, SketchUp's own
+    SOLID_SAMPLES   = 4               # per axis, across the shared bounds
+    SOLID_BUDGET    = 2_000_000       # edge-face and point-face tests
+    # Skewed so a ray rarely runs along an edge; a ray that grazes one is
+    # retried in the next direction.
+    RAY_DIRECTIONS  = [[0.5773, 0.4143, 0.7035], [-0.3251, 0.8432, 0.4281],
+                       [0.7071, -0.6124, 0.3536]]
+
+    # Every closed group and component, however deep in assemblies, with its
+    # world transform and bounds and the ids of the containers holding it.
+    def solid_parts(model)
+      parts = []
+      walk = lambda do |entities, transform, ancestors|
+        entities.each do |e|
+          next unless e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)
+          next if glue_to_container?(e)
+          world = transform * e.transformation
+          ents = container_entities(e)
+          if (e.manifold? rescue false)
+            faces = ents.grep(Sketchup::Face).map do |f|
+              ring = f.outer_loop.vertices.map { |v| v.position.transform(world).to_a }
+              rim = f.edges.map do |ed|
+                [ed.start.position.transform(world).to_a, ed.end.position.transform(world).to_a]
+              end
+              n = newell_normal(ring)
+              { face: f, normal: f.normal, origin: f.vertices[0].position,
+                world_normal: n, world_d: vdot(n, ring[0]), world_edges: rim,
+                min: (0..2).map { |k| rim.flatten(1).map { |c| c[k] }.min },
+                max: (0..2).map { |k| rim.flatten(1).map { |c| c[k] }.max } }
+            end
+            edges = ents.grep(Sketchup::Edge).map { |ed| [ed.start.position, ed.end.position] }
+            corners = edges.flatten.map { |pt| pt.transform(world).to_a }
+            name = part_name(e)
+            unless corners.empty?
+              parts << { entity: e, label: (name.empty? ? "##{e.entityID}" : "#{name}##{e.entityID}"),
+                         transform: world, inverse: world.inverse, ancestors: ancestors,
+                         min: (0..2).map { |k| corners.map { |c| c[k] }.min },
+                         max: (0..2).map { |k| corners.map { |c| c[k] }.max },
+                         faces: faces, edges: edges }
+            end
+          end
+          walk.call(ents, world, ancestors + [e.entityID])
+        end
+      end
+      walk.call(model.entities, Geom::Transformation.new, [])
+      parts
+    end
+
+    def vdot(a, b); a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; end
+
+    def vcross(a, b)
+      [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    end
+
+    # From the world-space loop, so a scaled or mirrored part still gets the
+    # true plane, as transforming the local normal would not.
+    def newell_normal(ring)
+      n = [0.0, 0.0, 0.0]
+      ring.each_with_index do |p, i|
+        q = ring[(i + 1) % ring.length]
+        n[0] += (p[1] - q[1]) * (p[2] + q[2])
+        n[1] += (p[2] - q[2]) * (p[0] + q[0])
+        n[2] += (p[0] - q[0]) * (p[1] + q[1])
+      end
+      len = Math.sqrt(vdot(n, n))
+      len > 0 ? n.map { |v| v / len } : n
+    end
+
+    # Where the line base + t * dir meets segment s..e, as values of t: none,
+    # one, or both ends of a segment lying along the line.
+    def line_meets_segment(base, dir, s, e)
+      r = [e[0] - s[0], e[1] - s[1], e[2] - s[2]]
+      w0 = [base[0] - s[0], base[1] - s[1], base[2] - s[2]]
+      b = vdot(dir, r)
+      c = vdot(r, r)
+      d = vdot(dir, w0)
+      f = vdot(r, w0)
+      denom = c - b * b
+      if denom.abs < 1e-12 * [c, 1.0].max
+        off = w0.each_with_index.map { |v, k| v - dir[k] * d }
+        return [] if Math.sqrt(vdot(off, off)) > SOLID_TOLERANCE
+        return [-d, vdot(dir, r) - d]
+      end
+      t = (b * f - c * d) / denom
+      w = (f - b * d) / denom
+      return [] if w < -1e-9 || w > 1 + 1e-9
+      on_line = [base[0] + dir[0] * t, base[1] + dir[1] * t, base[2] + dir[2] * t]
+      on_seg = [s[0] + r[0] * w, s[1] + r[1] * w, s[2] + r[2] * w]
+      gap = (0..2).map { |k| on_line[k] - on_seg[k] }
+      Math.sqrt(vdot(gap, gap)) > SOLID_TOLERANCE ? [] : [t]
+    end
+
+    # World points where a face of `a` crosses a face of `b` through both
+    # their interiors. Two closed surfaces cross only where the solids share
+    # volume, and a divider pushed through a shelf at an angle shows up only
+    # here: no edge of either lies inside the other, and the shared region is
+    # too thin for the samples to land in. The crossing is cut where either
+    # face's edges meet it, so each piece is wholly on both faces or not.
+    def faces_crossing(a, b)
+      inside = Sketchup::Face::PointInside
+      found = []
+      a[:faces].each do |fa|
+        b[:faces].each do |fb|
+          next if (0..2).any? { |k|
+            fa[:max][k] < fb[:min][k] - SOLID_TOLERANCE || fb[:max][k] < fa[:min][k] - SOLID_TOLERANCE }
+          u = vcross(fa[:world_normal], fb[:world_normal])
+          uu = vdot(u, u)
+          next if uu < 1e-12
+          # The point on both planes nearest the origin, and the line's way.
+          p1 = vcross(fb[:world_normal], u).map { |v| v * fa[:world_d] }
+          p2 = vcross(u, fa[:world_normal]).map { |v| v * fb[:world_d] }
+          base = (0..2).map { |k| (p1[k] + p2[k]) / uu }
+          dir = u.map { |v| v / Math.sqrt(uu) }
+
+          ts = (fa[:world_edges] + fb[:world_edges]).flat_map { |s, e| line_meets_segment(base, dir, s, e) }
+          ts.sort.each_cons(2) do |t0, t1|
+            next if t1 - t0 < SOLID_TOLERANCE
+            m = Geom::Point3d.new(*(0..2).map { |k| base[k] + dir[k] * (t0 + t1) / 2 })
+            next unless fa[:face].classify_point(m.transform(a[:inverse])) == inside &&
+                        fb[:face].classify_point(m.transform(b[:inverse])) == inside
+            found << Geom::Point3d.new(*(0..2).map { |k| base[k] + dir[k] * t0 })
+            found << Geom::Point3d.new(*(0..2).map { |k| base[k] + dir[k] * t1 })
+          end
+        end
+      end
+      found
+    end
+
+    def signed_distance(face, point)
+      o = face[:origin]
+      n = face[:normal]
+      (point.x - o.x) * n.x + (point.y - o.y) * n.y + (point.z - o.z) * n.z
+    end
+
+    def point_along(a, b, t)
+      Geom::Point3d.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
+    end
+
+    def touches_face?(face, point)
+      c = face[:face].classify_point(point)
+      c == Sketchup::Face::PointInside || c == Sketchup::Face::PointOnEdge ||
+        c == Sketchup::Face::PointOnVertex
+    end
+
+    # Is a point, in the part's own coordinates, strictly inside it? Ray-cast
+    # parity against its faces; model.raytest hits any geometry, so it cannot
+    # say which solid a point is in. nil when every ray grazed an edge.
+    def inside_solid?(part, point)
+      part[:faces].each do |f|
+        d = signed_distance(f, point)
+        next if d.abs > SOLID_TOLERANCE
+        n = f[:normal]
+        on_plane = Geom::Point3d.new(point.x - n.x * d, point.y - n.y * d, point.z - n.z * d)
+        return false if touches_face?(f, on_plane)
+      end
+
+      RAY_DIRECTIONS.each do |dir|
+        hits = 0
+        clean = part[:faces].all? do |f|
+          n = f[:normal]
+          along = dir[0] * n.x + dir[1] * n.y + dir[2] * n.z
+          next true if along.abs < 1e-9
+          t = -signed_distance(f, point) / along
+          next true if t <= 0
+          hit = Geom::Point3d.new(point.x + dir[0] * t, point.y + dir[1] * t, point.z + dir[2] * t)
+          c = f[:face].classify_point(hit)
+          hits += 1 if c == Sketchup::Face::PointInside
+          c != Sketchup::Face::PointOnEdge && c != Sketchup::Face::PointOnVertex
+        end
+        return hits.odd? if clean
+      end
+      nil
+    end
+
+    # The stretches of `a`'s edges that lie strictly inside `b`, as world end
+    # points. Each edge is split wherever it meets `b`'s surface, so every
+    # piece is wholly inside or wholly outside, and its midpoint says which.
+    def edges_inside(a, b, lo, hi)
+      to_b = b[:inverse] * a[:transform]
+      found = []
+      a[:edges].each do |s, e|
+        ws = s.transform(a[:transform])
+        we = e.transform(a[:transform])
+        # An edge on the shared box's boundary can still run inside `b`.
+        clear = (0..2).any? { |k|
+          [ws.to_a[k], we.to_a[k]].max < lo[k] - SOLID_TOLERANCE ||
+            [ws.to_a[k], we.to_a[k]].min > hi[k] + SOLID_TOLERANCE }
+        next if clear
+
+        p = s.transform(to_b)
+        q = e.transform(to_b)
+        cuts = [0.0, 1.0]
+        b[:faces].each do |f|
+          dp = signed_distance(f, p)
+          dq = signed_distance(f, q)
+          next unless (dp > SOLID_TOLERANCE && dq < -SOLID_TOLERANCE) ||
+                      (dp < -SOLID_TOLERANCE && dq > SOLID_TOLERANCE)
+          t = dp / (dp - dq)
+          cuts << t if touches_face?(f, point_along(p, q, t))
+        end
+        cuts = cuts.sort
+        cuts.each_cons(2) do |t0, t1|
+          next if t1 - t0 < 1e-9
+          next unless inside_solid?(b, point_along(p, q, (t0 + t1) / 2))
+          found << point_along(ws, we, t0) << point_along(ws, we, t1)
+        end
+      end
+      found
+    end
+
+    # Evidence that two parts share volume, in world inches: stretches of
+    # either's edges inside the other, faces crossing, and sample points
+    # inside both.
+    def shared_volume(a, b, lo, hi)
+      evidence = edges_inside(a, b, lo, hi) + edges_inside(b, a, lo, hi) + faces_crossing(a, b)
+
+      n = SOLID_SAMPLES
+      (0...n).each do |i|
+        (0...n).each do |j|
+          (0...n).each do |k|
+            w = Geom::Point3d.new(lo[0] + (hi[0] - lo[0]) * (i + 0.5) / n,
+                                  lo[1] + (hi[1] - lo[1]) * (j + 0.5) / n,
+                                  lo[2] + (hi[2] - lo[2]) * (k + 0.5) / n)
+            next unless inside_solid?(a, w.transform(a[:inverse]))
+            evidence << w if inside_solid?(b, w.transform(b[:inverse]))
+          end
+        end
+      end
+      evidence
+    end
+
+    # Pairs of closed parts sharing volume. Swept along X so only parts whose
+    # bounds overlap are ever compared.
+    def interpenetrations(model)
+      parts = solid_parts(model).sort_by { |p| p[:min][0] }
+      pairs = []
+      checked = 0
+      skipped = 0
+      spent = 0
+
+      parts.each_with_index do |a, i|
+        ((i + 1)...parts.length).each do |j|
+          b = parts[j]
+          break if b[:min][0] >= a[:max][0] - SOLID_TOLERANCE
+          # Hardware set into a board lives inside it by design.
+          next if a[:ancestors].include?(b[:entity].entityID) ||
+                  b[:ancestors].include?(a[:entity].entityID)
+          lo = (0..2).map { |k| [a[:min][k], b[:min][k]].max }
+          hi = (0..2).map { |k| [a[:max][k], b[:max][k]].min }
+          # Touching parts meet in a box with no thickness; that is contact.
+          next if (0..2).any? { |k| hi[k] - lo[k] <= SOLID_TOLERANCE }
+
+          # Splitting edges, crossing faces, then ray-casting the pieces and
+          # the samples.
+          cost = 5 * (a[:edges].length * b[:faces].length + b[:edges].length * a[:faces].length) +
+                 8 * a[:faces].length * b[:faces].length +
+                 SOLID_SAMPLES ** 3 * 4 * (a[:faces].length + b[:faces].length)
+          # Over budget, a pair is skipped and counted, never passed as clean.
+          if spent + cost > SOLID_BUDGET
+            skipped += 1
+            next
+          end
+          spent += cost
+          checked += 1
+
+          evidence = shared_volume(a, b, lo, hi)
+          next if evidence.empty?
+          min = (0..2).map { |k| evidence.map { |pt| pt.to_a[k] }.min }
+          max = (0..2).map { |k| evidence.map { |pt| pt.to_a[k] }.max }
+          pairs << {
+            a: { id: a[:entity].entityID, name: a[:label] },
+            b: { id: b[:entity].entityID, name: b[:label] },
+            overlap_cm: { min: min.map { |v| (v * 2.54).round(3) },
+                          max: max.map { |v| (v * 2.54).round(3) },
+                          size: (0..2).map { |k| ((max[k] - min[k]) * 2.54).round(3) } }
+          }
+        end
+      end
+
+      { pairs: pairs, checked: checked, skipped: skipped }
+    end
+
     def check_model(params)
       model = Sketchup.active_model
       raise "No active model" unless model
@@ -964,7 +1255,7 @@ module SU_MCP
                 "the mating faces of a joint. Each face is buried against " \
                 "the other solid, so nothing flickers. Solids that overlap " \
                 "flush, facing the same way, are still reported. Parts that " \
-                "share volume without a common face are not detected."
+                "share volume without a common face are under interpenetrations."
         )
       end
       if verbose || open_shells.any?
@@ -973,12 +1264,25 @@ module SU_MCP
                         "operations or a clean export."
       end
 
+      clashes = interpenetrations(model)
+      penetrating = {
+        count: clashes[:pairs].length,
+        shown: [clashes[:pairs].length, limit].min,
+        pairs_checked: clashes[:checked],
+        pairs_skipped: clashes[:skipped],
+        pairs: clashes[:pairs][0, limit]
+      }
+      if verbose || clashes[:pairs].any? || clashes[:skipped] > 0
+        penetrating[:note] = "Closed parts, inside assemblies too, that share volume -- a "                              "tenon running past the bottom of its mortise into the next "                              "part, two parts placed through each other, a part "                              "duplicated in place. Parts that only touch are not "                              "reported. overlap_cm is the extent of the evidence found, "                              "an approximation of the shared region. Fix by shortening "                              "or moving the part that overruns; when one part should be "                              "cut by the other, cut the joint with the joinery tools "                              "instead. pairs_skipped counts overlapping pairs left "                              "unchecked when the work budget ran out; they are "                              "unknown, not clean."
+      end
+
       {
         success: true,
         result: {
           faces_scanned: entries.length,
           scan_truncated: truncated_scan,
           coplanar_overlaps: coplanar,
+          interpenetrations: penetrating,
           open_shells: shells
         }
       }

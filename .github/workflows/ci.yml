@@ -53,6 +53,9 @@ jobs:
       - name: Inspection tool tests
         run: ruby tests/test_inspection.rb
 
+      - name: Interpenetration tests
+        run: ruby tests/test_interpenetration.rb
+
       - name: Cut list and compare_skp tests
         run: ruby tests/test_cut_list.rb
 

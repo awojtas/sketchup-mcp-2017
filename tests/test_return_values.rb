@@ -153,8 +153,9 @@ end
 loose = []
 model.define_singleton_method(:entities) { loose }
 def server.each_world_face(_model); []; end
+def server.interpenetrations(_model); { pairs: [], checked: 0, skipped: 0 }; end
 def notes(result)
-  [result[:coplanar_overlaps], result[:open_shells]].flat_map { |c| c.keys.grep(/note/) }
+  [result[:coplanar_overlaps], result[:interpenetrations], result[:open_shells]].flat_map { |c| c.keys.grep(/note/) }
 end
 
 clean = server.send(:check_model, {})[:result]
@@ -163,7 +164,7 @@ wire = { success: true, result: clean }.to_json
 check("clean: under 300 bytes", wire.bytesize < 300, "#{wire.bytesize} bytes")
 
 verbose = server.send(:check_model, "verbose" => true)[:result]
-check("verbose: every note", notes(verbose).length == 4, notes(verbose).inspect)
+check("verbose: every note", notes(verbose).length == 5, notes(verbose).inspect)
 
 loose << OpenPart.new
 found = server.send(:check_model, {})[:result]
