@@ -131,5 +131,93 @@ server.send(:create_component, "type" => "cube")
 check("after the transaction: create_component opens its own again",
       model.operations == [[:start, "MCP create_component"], [:commit]], model.operations.inspect)
 
+# component: true draws the part into a definition of that name and places an
+# instance, so array_copy can repeat it as instances that share it.
+class FakeDefinition
+  attr_reader :name, :entities
+  def initialize(name); @name = name; @entities = FakeEntities.new; @instances = 0; end
+  def count_instances; @instances; end
+  def placed(n); @instances += n; end
+  def valid?; true; end
+end
+
+class FakeDefinitions
+  attr_reader :added
+  def initialize; @all = {}; @added = []; end
+  def [](name); @all[name]; end
+  def add(name); @added << name; @all[name] = FakeDefinition.new(name); end
+end
+
+class FakeInstance < Sketchup::ComponentInstance
+  attr_reader :definition, :transformation
+  def initialize(parent, definition, transformation)
+    @parent, @definition, @transformation = parent, definition, transformation
+  end
+  def entityID; object_id; end
+  def valid?; @parent.instances.include?(self); end
+  def erase!; @parent.instances.delete(self); @definition.placed(-1); end
+  def manifold?
+    !@definition.entities.faces.empty? && @definition.entities.edges.all? { |e| e.faces.length == 2 }
+  end
+end
+
+class FakeEntities
+  def instances; @instances ||= []; end
+  def length; @faces.length; end
+  def clear!; @faces.clear; end
+  def add_instance(definition, transformation)
+    definition.placed(1)
+    instances << FakeInstance.new(self, definition, transformation)
+    instances.last
+  end
+end
+
+class FakeModel
+  def definitions; @definitions ||= FakeDefinitions.new; end
+end
+
+# What create_component reports back is test_return_values.rb's concern.
+server.define_singleton_method(:after_state) { |entity| { id: entity.entityID } }
+
+model = fresh_model
+result = server.send(:create_component, "type" => "cube", "name" => "Leg", "component" => true,
+                     "position" => [30, 0, 0], "dimensions" => [5, 5, 70])
+leg = model.active_entities.instances.first
+check("component: placed as an instance of a definition of that name",
+      model.definitions.added == ["Leg"] && leg && leg.definition.name == "Leg",
+      model.definitions.added.inspect)
+check("component: no group is left behind", model.active_entities.groups.empty?)
+check("component: its geometry is in the definition, and solid", leg && leg.manifold?)
+check("component: the id returned is the instance's", leg && result[:id] == leg.entityID)
+check("component: the instance is at the position asked for",
+      leg && leg.transformation.offset.map { |v| (v * 2.54).round(3) } == [30, 0, 0],
+      leg && leg.transformation.offset.inspect)
+
+err = attempt(server, :create_component, "type" => "cube", "name" => "Leg", "component" => true)
+check("component: a name already in use is refused",
+      err && err.include?("already exists") && model.definitions.added == ["Leg"], err.inspect)
+
+model = fresh_model
+err = attempt(server, :create_component, "type" => "cube", "component" => true)
+check("component without a name: refused before anything is made",
+      err && err.include?("needs a name") && model.operations.empty?, err.inspect)
+err = attempt(server, :create_component, "type" => "cube", "name" => "Leg", "component" => "yes")
+check("component must be true or false", err && err.include?("true or false"), err.inspect)
+
+# A failed part inside a transaction isn't undone by an abort the caller may
+# never send, so its definition is emptied and the name can be used again.
+model = fresh_model
+server.send(:transaction, "action" => "start")
+err = attempt(server, :create_component, "type" => "sphere", "name" => "Knob", "component" => true,
+              "dimensions" => [0.00001] * 3)
+check("component in a transaction: a failed part is removed",
+      !err.nil? && model.active_entities.instances.empty?, err.inspect)
+server.send(:create_component, "type" => "sphere", "name" => "Knob", "component" => true,
+            "dimensions" => [3, 3, 3])
+server.send(:transaction, "action" => "commit")
+check("component in a transaction: its name can be used again",
+      model.active_entities.instances.length == 1 && model.definitions.added == ["Knob"],
+      model.definitions.added.inspect)
+
 puts "\n#{$failures.zero? ? 'ALL TESTS PASSED' : "#{$failures} FAILURE(S)"}"
 exit($failures.zero? ? 0 : 1)

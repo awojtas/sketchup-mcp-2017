@@ -7,7 +7,7 @@ import threading
 import logging
 from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
-from typing import AsyncIterator, Dict, Any, List, Optional, Tuple
+from typing import AsyncIterator, Dict, Any, List, Optional, Tuple, Union
 
 # ───── Configuration (env-driven) ─────────────────────────────────────────
 SKETCHUP_HOST    = os.environ.get("SKETCHUP_MCP_HOST", "localhost")
@@ -30,7 +30,7 @@ logger.info("SketchupMCP Server %s starting up", __version__)
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 5
+PROTOCOL = 6
 
 
 # ───── Typed errors ───────────────────────────────────────────────────────
@@ -416,7 +416,8 @@ def create_component(
     position: List[float] = None,
     dimensions: List[float] = None,
     units: str = "cm",
-    name: Optional[str] = None
+    name: Optional[str] = None,
+    component: bool = False
 ) -> str:
     """Create a primitive as a Group in SketchUp, in one undo step.
 
@@ -428,6 +429,13 @@ def create_component(
                     be equal; a sphere's x, y and z must all be equal.
         units:      "cm" (default) or "in" to supply SketchUp internal units.
         name:       optional name for the new group.
+        component:  make the part a component instead of a group, with a
+                    definition called name (required). For repeated parts --
+                    legs, slats, shelves -- make one, then array_copy it: the
+                    copies share the definition, so a cut, chamfer or joint
+                    made on one is made on all of them. set_material colours
+                    one instance only. Refused if the name is already a
+                    definition's.
 
     Solids are built UPWARD from the given z. Lengths are centimetres unless
     units is "in" -- these were previously passed through as inches, so a
@@ -447,6 +455,8 @@ def create_component(
     }
     if name is not None:
         args["name"] = name
+    if component:
+        args["component"] = True
     return _call(ctx, "create_component", args)
 
 @mcp.tool()
@@ -532,13 +542,31 @@ def get_selection(ctx: Context) -> str:
 def set_material(
     ctx: Context,
     id: int,
-    material: str
+    material: str,
+    color: Optional[Union[List[int], str]] = None,
+    alpha: Optional[float] = None
 ) -> str:
-    """Set material for a component.
+    """Apply a material to an entity, creating or recolouring it as needed.
+
+    Args:
+        id:       entityID of the entity.
+        material: a material already in the model, a colour name (red, green,
+                  blue, yellow, cyan, magenta, white, black, brown, orange,
+                  grey...) or "#rrggbb". Any other name needs color, and is
+                  refused without it -- it used to turn silently into a wood
+                  colour.
+        color:    [r, g, b] (0-255) or "#rrggbb". Creates the material in this
+                  colour, or recolours an existing one -- everywhere it is used.
+        alpha:    opacity from 0 (clear) to 1 (opaque), e.g. 0.3 for glass.
 
     Returns the entity as measure reports it, including the material applied.
     """
-    return _call(ctx, "set_material", {"id": id, "material": material})
+    args: Dict[str, Any] = {"id": id, "material": material}
+    if color is not None:
+        args["color"] = color
+    if alpha is not None:
+        args["alpha"] = alpha
+    return _call(ctx, "set_material", args)
 
 @mcp.tool()
 def export_scene(
@@ -742,7 +770,8 @@ def array_copy(ctx: Context, id: int, count: int, offset: List[float],
         unglue: allow a glue-to component to leave its glue plane.
 
     Groups stay groups; component instances stay instances sharing their
-    definition. For a grid, run it again on one of the resulting ids.
+    definition, so repeated parts made with create_component's component
+    flag stay one part. For a grid, run it again on one of the resulting ids.
 
     Every copy's position is checked against where it should land before the
     operation is committed, so a wrong step -- or one applied in inches --
@@ -770,7 +799,8 @@ def create_components(ctx: Context, items: List[Dict[str, Any]]) -> str:
         items: list of specs, each taking the same fields as create_component:
                {"type": "cube"|"cylinder"|"sphere"|"cone",
                 "position": [x, y, z], "dimensions": [x, y, z],
-                "units": "cm" (default) or "in", "name": optional}
+                "units": "cm" (default) or "in", "name": optional,
+                "component": optional, true to share a definition}
 
     Every item is validated before anything is built, and the whole run is one
     abortable operation -- so a bad spec anywhere means NOTHING is created,
@@ -990,6 +1020,8 @@ def measure(ctx: Context, id: int) -> str:
 
 @mcp.tool()
 def snapshot(ctx: Context, width: int = 1600, height: int = 1000,
+             view: Optional[str] = None,
+             zoom: Optional[Union[str, List[int]]] = None,
              camera: Optional[Dict[str, Any]] = None,
              antialias: bool = True, path: Optional[str] = None,
              compression: float = 0.9, as_image: bool = True):
@@ -1002,8 +1034,18 @@ def snapshot(ctx: Context, width: int = 1600, height: int = 1000,
     Args:
         width, height: Output pixel dimensions. Smaller is cheaper to send;
                        around 1000x700 is plenty to inspect a model.
+        view: "iso", "front", "back", "left", "right", "top" or "bottom".
+              Points the camera for you -- no eye/target maths -- and frames
+              the shot on zoom, or the whole model. Front looks along +Y;
+              iso is from front-right, above, in perspective; the others are
+              orthographic, so they measure true.
+        zoom: "extents" (whole model), "selection", or a list of entity ids
+              to fill the frame with. Works with view, camera, or on its own.
+              Whenever view or zoom is given, the user's camera is put back
+              after the render.
         camera: Optional {eye: [x,y,z], target: [x,y,z], up: [x,y,z],
                           perspective: bool, fov: float}. Lengths in CM.
+                For a custom angle; not with view. Left set after the render.
         antialias: Enable 2x AA.
         path: Destination path (default: temp file).
         compression: PNG compression 0..1.
@@ -1014,6 +1056,10 @@ def snapshot(ctx: Context, width: int = 1600, height: int = 1000,
         "width": width, "height": height,
         "antialias": antialias, "compression": compression,
     }
+    if view is not None:
+        args["view"] = view
+    if zoom is not None:
+        args["zoom"] = zoom
     if camera is not None:
         args["camera"] = camera
     if path is not None:
@@ -1185,6 +1231,54 @@ def cut_pocket(ctx: Context, id: int, points: List[List[float]], depth: float) -
     cutter, angled or curved intersections -- use solid_op, which needs Pro.
     """
     return _call(ctx, "cut_pocket", {"id": id, "points": points, "depth": depth})
+
+
+@mcp.tool()
+def chamfer_edges(ctx: Context, id: int, edges: List[List[List[float]]],
+                  distance: float) -> str:
+    """Bevel edges of a solid, the same distance back along each face.
+
+    Args:
+        id:       entityID of the solid (a group or component instance).
+        edges:    the edges to bevel, each [[x, y, z], [x, y, z]] -- its two end
+                  points in CENTIMETRES, world space, as measure's bounds give
+                  the corners. Edges that meet end to end are swept as one run,
+                  so a corner between them mitres cleanly: pass all four top
+                  edges of a board together to bevel round it.
+        distance: how far the bevel runs along each face, in centimetres.
+
+    Draws the profile on the face at the end of the edge and runs Follow Me
+    along it, as you would by hand. Only straight edges of box-like parts --
+    each edge ending at a face square to it. Anything else, an inside corner,
+    or a bevel wider than a face is refused. A result that is not a smaller
+    solid is rolled back. On a component instance it changes the definition,
+    so every instance of it.
+    """
+    return _call(ctx, "chamfer_edges",
+                 {"id": id, "edges": edges, "distance": distance},
+                 timeout=LONG_TIMEOUT)
+
+
+@mcp.tool()
+def fillet_edges(ctx: Context, id: int, edges: List[List[List[float]]],
+                 radius: float, segments: int = 8) -> str:
+    """Round edges of a solid.
+
+    Args:
+        id:       entityID of the solid (a group or component instance).
+        edges:    the edges to round, each [[x, y, z], [x, y, z]] in
+                  CENTIMETRES, world space. Edges that meet end to end are
+                  swept as one run, so the corner between them is rounded too.
+        radius:   radius of the round, in centimetres.
+        segments: straight segments in the quarter circle (2-48).
+
+    Same method and limits as chamfer_edges, and the two faces at each edge
+    must meet at a right angle.
+    """
+    return _call(ctx, "fillet_edges",
+                 {"id": id, "edges": edges, "radius": radius,
+                  "segments": segments},
+                 timeout=LONG_TIMEOUT)
 
 
 @mcp.tool()

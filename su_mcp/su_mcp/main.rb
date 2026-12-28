@@ -40,7 +40,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 5
+    PROTOCOL = 6
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -969,6 +969,13 @@ module SU_MCP
       }
     end
 
+    def repeat_instance(source)
+      copy = source.parent.entities.add_instance(source.definition, source.transformation)
+      copy.material = source.material
+      copy.layer = source.layer
+      copy
+    end
+
     # Repeat an entity along a vector -- slats, pickets, balusters, shelves,
     # drawer runs.
     #
@@ -978,8 +985,9 @@ module SU_MCP
     # repeat as they are, where listing primitives out would mean rebuilding
     # the joinery on every one.
     #
-    # entity.copy preserves the type, so a Group stays a Group and a
-    # ComponentInstance stays an instance sharing its definition.
+    # A Group is copied with Group#copy. A ComponentInstance has no #copy, so
+    # it is repeated by adding new instances of its definition, which keeps
+    # every copy sharing it.
     def array_copy(params)
       model = Sketchup.active_model
       raise "No active model" unless model
@@ -1021,7 +1029,11 @@ module SU_MCP
         model.start_operation("MCP array_copy", true)
 
         (1...count).each do |i|
-          copy = source.copy
+          copy = if source.is_a?(Sketchup::ComponentInstance)
+                   repeat_instance(source)
+                 else
+                   source.copy
+                 end
           raise "copy #{i} failed" unless copy && copy.valid?
           shift = Geom::Transformation.translation(
             Geom::Vector3d.new(step_cm[0] * i / 2.54,
@@ -1150,7 +1162,7 @@ module SU_MCP
     end
 
     COMPONENT_TYPES = %w[cube cylinder sphere cone]
-    COMPONENT_PARAMS = %w[type position dimensions units name]
+    COMPONENT_PARAMS = %w[type position dimensions units name component]
 
     # Round parts are inscribed polygons of this many sides, so they come out
     # a little under true volume: about 1.1% for a cylinder or cone.
@@ -1185,7 +1197,7 @@ module SU_MCP
       ensure
         unless committed
           if !own_operation
-            group.erase! if group && group.valid?
+            discard_part(group)
           elsif model.respond_to?(:abort_operation)
             model.abort_operation rescue nil
           end
@@ -1223,6 +1235,14 @@ module SU_MCP
         raise ArgumentError, "name must be a string, got #{name.inspect}"
       end
 
+      component = spec["component"]
+      unless component.nil? || component == true || component == false
+        raise ArgumentError, "component must be true or false, got #{component.inspect}"
+      end
+      if component && (name.nil? || name.strip.empty?)
+        raise ArgumentError, "component needs a name: it becomes the name of the shared definition"
+      end
+
       round = { "cylinder" => 2, "cone" => 2, "sphere" => 3 }[type]
       if round && dims.first(round).map(&:to_f).uniq.length > 1
         raise ArgumentError, "a #{type}'s first #{round} dimensions are its diameter and must be " \
@@ -1248,8 +1268,13 @@ module SU_MCP
       placement = Geom::Transformation.translation(Geom::Vector3d.new(pos[0], pos[1], pos[2]))
       log "Creating #{params['type']} at #{pos.inspect} with dimensions #{dims.inspect}"
 
-      group = Sketchup.active_model.active_entities.add_group
-      entities = group.entities
+      # component: true draws into a definition of that name instead of a
+      # group, so array_copy repeats it as instances that share it, and a cut
+      # made on one is made on all of them.
+      active = Sketchup.active_model.active_entities
+      definition = params["component"] ? new_part_definition(Sketchup.active_model, params["name"]) : nil
+      group = definition ? nil : active.add_group
+      entities = definition ? definition.entities : group.entities
       radius = dims[0] / 2.0
       up = Geom::Vector3d.new(0, 0, 1)
 
@@ -1303,13 +1328,25 @@ module SU_MCP
       end
 
       soften_facets(entities) unless params["type"] == "cube"
+      return active.add_instance(definition, placement) if definition
       group.name = params["name"] if params["name"]
       group.transformation = placement
       group
     rescue StandardError => e
       log "Error creating #{params['type']}: #{e.message}"
       group.erase! if group && group.valid?
+      definition.entities.clear! if definition && definition.valid? && definition.count_instances == 0
       raise
+    end
+
+    # Removes a part built inside someone else's operation, which their abort
+    # would not undo. A component's definition is emptied too, so the name is
+    # free to build it again.
+    def discard_part(part)
+      return unless part && part.valid?
+      definition = part.is_a?(Sketchup::ComponentInstance) ? part.definition : nil
+      part.erase!
+      definition.entities.clear! if definition && definition.count_instances == 0
     end
 
     # Hides the edges between the facets of a curved surface so it renders
@@ -1322,6 +1359,19 @@ module SU_MCP
         edge.soft = true
         edge.smooth = true
       end
+    end
+
+    def new_part_definition(model, name)
+      existing = model.definitions[name]
+      if existing
+        # Left empty by a build that failed part-way: reuse it, rather than
+        # make the caller pick a new name for a part that was never made.
+        return existing if existing.count_instances == 0 && existing.entities.length == 0
+        raise "A component definition named '#{name}' already exists. To add " \
+              "another of that part, array_copy one of its instances; for a " \
+              "different part, use a different name."
+      end
+      model.definitions.add(name)
     end
 
     def delete_component(params)
@@ -1596,84 +1646,80 @@ module SU_MCP
       end
     end
     
+    # Colours set_material knows by name when it has to create a material.
+    MATERIAL_COLOURS = {
+      "red" => [255, 0, 0], "green" => [0, 255, 0], "blue" => [0, 0, 255],
+      "yellow" => [255, 255, 0], "cyan" => [0, 255, 255], "turquoise" => [0, 255, 255],
+      "magenta" => [255, 0, 255], "purple" => [255, 0, 255],
+      "white" => [255, 255, 255], "black" => [0, 0, 0], "brown" => [139, 69, 19],
+      "orange" => [255, 165, 0], "gray" => [128, 128, 128], "grey" => [128, 128, 128]
+    }
+
+    # set_material({ "id": 12, "material": "Oak", "color": [184, 134, 72], "alpha": 1.0 })
+    #
+    # A name that is not already a material in the model, not a colour name and
+    # not "#rrggbb" used to become a wood colour with no word said, so "Glass",
+    # "Steel" and "Walnut" all came out the same brown. It is now refused unless
+    # color says what it should look like.
     def set_material(params)
       log "Setting material with params: #{params.inspect}"
       model = Sketchup.active_model
-      
+      raise "No active model" unless model
+
+      reject_unknown_params!(params, %w[id material color alpha], "set_material")
+      material_name = params["material"].to_s
+      raise "material is required" if material_name.strip.empty?
+
+      color = params["color"].nil? ? nil : parse_colour(params["color"])
+      alpha = params["alpha"]
+      unless alpha.nil? || (alpha.is_a?(Numeric) && alpha >= 0 && alpha <= 1)
+        raise "alpha must be a number from 0 (clear) to 1 (opaque), got #{alpha.inspect}"
+      end
+
       # Handle ID format - strip quotes if present
       id_str = params["id"].to_s.gsub('"', '')
-      log "Looking for entity with ID: #{id_str}"
-      
       entity = model.find_entity_by_id(id_str.to_i)
-      
-      if entity
-        log "Found entity: #{entity.inspect}"
-        
-        material_name = params["material"]
-        log "Setting material to: #{material_name}"
-        
-        # Get or create the material
-        material = model.materials[material_name]
-        if !material
-          # Create a new material if it doesn't exist
-          material = model.materials.add(material_name)
-          
-          # Handle color specification
-          case material_name.downcase
-          when "red"
-            material.color = Sketchup::Color.new(255, 0, 0)
-          when "green"
-            material.color = Sketchup::Color.new(0, 255, 0)
-          when "blue"
-            material.color = Sketchup::Color.new(0, 0, 255)
-          when "yellow"
-            material.color = Sketchup::Color.new(255, 255, 0)
-          when "cyan", "turquoise"
-            material.color = Sketchup::Color.new(0, 255, 255)
-          when "magenta", "purple"
-            material.color = Sketchup::Color.new(255, 0, 255)
-          when "white"
-            material.color = Sketchup::Color.new(255, 255, 255)
-          when "black"
-            material.color = Sketchup::Color.new(0, 0, 0)
-          when "brown"
-            material.color = Sketchup::Color.new(139, 69, 19)
-          when "orange"
-            material.color = Sketchup::Color.new(255, 165, 0)
-          when "gray", "grey"
-            material.color = Sketchup::Color.new(128, 128, 128)
-          else
-            # If it's a hex color code like "#FF0000"
-            if material_name.start_with?("#") && material_name.length == 7
-              begin
-                r = material_name[1..2].to_i(16)
-                g = material_name[3..4].to_i(16)
-                b = material_name[5..6].to_i(16)
-                material.color = Sketchup::Color.new(r, g, b)
-              rescue
-                # Default to a wood color if parsing fails
-                material.color = Sketchup::Color.new(184, 134, 72)
-              end
-            else
-              # Default to a wood color
-              material.color = Sketchup::Color.new(184, 134, 72)
-            end
-          end
+      raise "Entity not found: #{id_str}" unless entity
+
+      material = model.materials[material_name]
+      unless material
+        color ||= MATERIAL_COLOURS[material_name.downcase]
+        color ||= parse_colour(material_name) if material_name =~ /\A#\h{6}\z/
+        unless color
+          raise "No material named '#{material_name}' in this model, and it is not a " \
+                "colour name (#{MATERIAL_COLOURS.keys.join(', ')}) or #rrggbb. " \
+                "Pass color: [r, g, b] or \"#rrggbb\" to create it with that colour."
         end
-        
-        # Apply the material to the entity
-        if entity.respond_to?(:material=)
-          entity.material = material
-        elsif entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance)
-          # For groups and components, we need to apply to all faces
-          entities = entity.is_a?(Sketchup::Group) ? entity.entities : entity.definition.entities
-          entities.grep(Sketchup::Face).each { |face| face.material = material }
-        end
-        
-        { success: true, id: entity.entityID, result: after_state(entity) }
-      else
-        raise "Entity not found"
+        material = model.materials.add(material_name)
       end
+
+      # On an existing material this recolours it everywhere it is used, which
+      # is what changing a material means in SketchUp.
+      material.color = Sketchup::Color.new(*color) if color
+      material.alpha = alpha.to_f unless alpha.nil?
+
+      # Apply the material to the entity
+      if entity.respond_to?(:material=)
+        entity.material = material
+      elsif entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance)
+        # For groups and components, we need to apply to all faces
+        entities = entity.is_a?(Sketchup::Group) ? entity.entities : entity.definition.entities
+        entities.grep(Sketchup::Face).each { |face| face.material = material }
+      end
+
+      { success: true, id: entity.entityID, result: after_state(entity) }
+    end
+
+    # [r, g, b] with each 0..255, or "#rrggbb".
+    def parse_colour(value)
+      if value.is_a?(String) && value =~ /\A#\h{6}\z/
+        return [value[1..2].to_i(16), value[3..4].to_i(16), value[5..6].to_i(16)]
+      end
+      if value.is_a?(Array) && value.length == 3 &&
+         value.all? { |c| c.is_a?(Numeric) && c >= 0 && c <= 255 }
+        return value.map { |c| c.round }
+      end
+      raise "color must be [r, g, b] with each 0-255, or \"#rrggbb\", got #{value.inspect}"
     end
     
     # Reject arguments the handler does not understand.
@@ -1892,7 +1938,13 @@ module SU_MCP
 
       # Solid ops consume both operands. Copy the tool when the caller wants it
       # to survive, so "keep_tool" does not depend on operand order.
-      operand = params["keep_tool"] ? tool.copy : tool
+      operand = if !params["keep_tool"]
+                  tool
+                elsif tool.is_a?(Sketchup::ComponentInstance)
+                  repeat_instance(tool)
+                else
+                  tool.copy
+                end
 
       # The receiver is the cutter, the argument survives. Confirmed on
       # SketchUp 2017: a 10cm cube subtract a 20cm cube (125cm3 overlap)
@@ -2041,249 +2093,190 @@ module SU_MCP
     end
 
 
+    # chamfer_edges({ "id": 12, "edges": [[[x, y, z], [x, y, z]], ...], "distance": 0.5 })
+    # fillet_edges({ "id": 12, "edges": [...], "radius": 0.5, "segments": 8 })
+    #
+    # Bevel or round edges of a solid the way a person does in SketchUp: draw
+    # the profile on the face at the end of the edge, then Follow Me along it.
+    # Edges are given by their two end points in world centimetres, as measure
+    # reports them. Edges that meet are swept as one path so the corner mitres.
+    #
+    # Only straight edges that end at a face square to them -- the edges of a
+    # board or box -- and, for a fillet, between two faces at right angles.
+    # Anything else is refused rather than guessed at, and a sweep that does
+    # not leave a smaller solid is rolled back.
     def chamfer_edges(params)
-      log "Chamfering edges with params: #{params.inspect}"
-      model = Sketchup.active_model
-      
-      # Get entity ID
-      entity_id = params["entity_id"].to_s.gsub('"', '')
-      log "Looking for entity with ID: #{entity_id}"
-      
-      entity = model.find_entity_by_id(entity_id.to_i)
-      unless entity
-        raise "Entity not found: #{entity_id}"
-      end
-      
-      # Ensure entity is a group or component instance
-      unless entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance)
-        raise "Chamfer operation requires a group or component instance"
-      end
-      
-      # Get the distance parameter
-      distance = params["distance"] || 0.5
-      
-      # Get the entities collection
-      entities = entity.is_a?(Sketchup::Group) ? entity.entities : entity.definition.entities
-      
-      # Find all edges in the entity
-      edges = entities.grep(Sketchup::Edge)
-      
-      # If specific edges are provided, filter the edges
-      if params["edge_indices"] && params["edge_indices"].is_a?(Array)
-        edge_indices = params["edge_indices"]
-        edges = edges.select.with_index { |_, i| edge_indices.include?(i) }
-      end
-      
-      # Create a new group to hold the result
-      result_group = model.active_entities.add_group
-      
-      # Copy all entities from the original to the result
-      entities.each do |e|
-        e.copy(result_group.entities)
-      end
-      
-      # Get the edges in the result group
-      result_edges = result_group.entities.grep(Sketchup::Edge)
-      
-      # If specific edges were provided, filter the result edges
-      if params["edge_indices"] && params["edge_indices"].is_a?(Array)
-        edge_indices = params["edge_indices"]
-        result_edges = result_edges.select.with_index { |_, i| edge_indices.include?(i) }
-      end
-      
-      # Perform the chamfer operation
-      begin
-        # Create a transformation for the chamfer
-        chamfer_transform = Geom::Transformation.scaling(1.0 - distance)
-        
-        # For each edge, create a chamfer
-        result_edges.each do |edge|
-          # Get the faces connected to this edge
-          faces = edge.faces
-          next if faces.length < 2
-          
-          # Get the start and end points of the edge
-          start_point = edge.start.position
-          end_point = edge.end.position
-          
-          # Calculate the midpoint of the edge
-          midpoint = Geom::Point3d.new(
-            (start_point.x + end_point.x) / 2.0,
-            (start_point.y + end_point.y) / 2.0,
-            (start_point.z + end_point.z) / 2.0
-          )
-          
-          # Create a chamfer by creating a new face
-          # This is a simplified approach - in a real implementation,
-          # you would need to handle various edge cases
-          new_points = []
-          
-          # For each vertex of the edge
-          [edge.start, edge.end].each do |vertex|
-            # Get all edges connected to this vertex
-            connected_edges = vertex.edges - [edge]
-            
-            # For each connected edge
-            connected_edges.each do |connected_edge|
-              # Get the other vertex of the connected edge
-              other_vertex = (connected_edge.vertices - [vertex])[0]
-              
-              # Calculate a point along the connected edge
-              direction = other_vertex.position - vertex.position
-              new_point = vertex.position.offset(direction, distance)
-              
-              new_points << new_point
-            end
-          end
-          
-          # Create a new face using the new points
-          if new_points.length >= 3
-            result_group.entities.add_face(new_points)
-          end
-        end
-        
-        # Clean up the original entity if requested
-        if params["delete_original"]
-          entity.erase! if entity.valid?
-        end
-        
-        # Return the result
-        { 
-          success: true, 
-          id: result_group.entityID
-        }
-      rescue StandardError => e
-        log "Error in chamfer_edges: #{e.message}"
-        log e.backtrace.join("\n")
-        
-        # Clean up the result group if there was an error
-        result_group.erase! if result_group.valid?
-        
-        raise
+      reject_unknown_params!(params, %w[id edges distance], "chamfer_edges")
+      distance_cm = params["distance"].to_f
+      raise "distance must be greater than 0 (cm)" unless distance_cm > 0
+      size = distance_cm / 2.54
+      sweep_edges(params, "chamfer_edges", size, false) do |corner, v1, v2|
+        [offset_point(corner, v1, size), offset_point(corner, v2, size)]
       end
     end
-    
+
     def fillet_edges(params)
-      log "Filleting edges with params: #{params.inspect}"
+      reject_unknown_params!(params, %w[id edges radius segments], "fillet_edges")
+      radius_cm = params["radius"].to_f
+      raise "radius must be greater than 0 (cm)" unless radius_cm > 0
+      segments = (params["segments"] || 8).to_i
+      raise "segments must be from 2 to 48" unless segments >= 2 && segments <= 48
+      r = radius_cm / 2.54
+      sweep_edges(params, "fillet_edges", r, true) do |corner, v1, v2|
+        centre = offset_point(offset_point(corner, v1, r), v2, r)
+        # A quarter circle from the point r along v1 to the point r along v2,
+        # bowed toward the corner it replaces.
+        (0..segments).map do |i|
+          t = Math::PI / 2 * i / segments
+          offset_point(offset_point(centre, v2, -r * Math.cos(t)), v1, -r * Math.sin(t))
+        end
+      end
+    end
+
+    def offset_point(point, vector, distance)
+      Geom::Point3d.new(point.x + vector.x * distance,
+                        point.y + vector.y * distance,
+                        point.z + vector.z * distance)
+    end
+
+    def sweep_edges(params, tool, size, square_only)
       model = Sketchup.active_model
-      
-      # Get entity ID
-      entity_id = params["entity_id"].to_s.gsub('"', '')
-      log "Looking for entity with ID: #{entity_id}"
-      
-      entity = model.find_entity_by_id(entity_id.to_i)
-      unless entity
-        raise "Entity not found: #{entity_id}"
+      raise "No active model" unless model
+      target = resolve_solid(model, params["id"], "target")
+      entities = target.is_a?(Sketchup::Group) ? target.entities : target.definition.entities
+
+      wanted = params["edges"]
+      unless wanted.is_a?(Array) && !wanted.empty? &&
+             wanted.all? { |e| e.is_a?(Array) && e.length == 2 && e.all? { |p| p.is_a?(Array) && p.length == 3 } }
+        raise "edges must be a list of edges, each [[x, y, z], [x, y, z]]: its two " \
+              "end points in cm, as measure reports the part's corners"
       end
-      
-      # Ensure entity is a group or component instance
-      unless entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance)
-        raise "Fillet operation requires a group or component instance"
-      end
-      
-      # Get the radius parameter
-      radius = params["radius"] || 0.5
-      
-      # Get the number of segments for the fillet
-      segments = params["segments"] || 8
-      
-      # Get the entities collection
-      entities = entity.is_a?(Sketchup::Group) ? entity.entities : entity.definition.entities
-      
-      # Find all edges in the entity
-      edges = entities.grep(Sketchup::Edge)
-      
-      # If specific edges are provided, filter the edges
-      if params["edge_indices"] && params["edge_indices"].is_a?(Array)
-        edge_indices = params["edge_indices"]
-        edges = edges.select.with_index { |_, i| edge_indices.include?(i) }
-      end
-      
-      # Create a new group to hold the result
-      result_group = model.active_entities.add_group
-      
-      # Copy all entities from the original to the result
-      entities.each do |e|
-        e.copy(result_group.entities)
-      end
-      
-      # Get the edges in the result group
-      result_edges = result_group.entities.grep(Sketchup::Edge)
-      
-      # If specific edges were provided, filter the result edges
-      if params["edge_indices"] && params["edge_indices"].is_a?(Array)
-        edge_indices = params["edge_indices"]
-        result_edges = result_edges.select.with_index { |_, i| edge_indices.include?(i) }
-      end
-      
-      # Perform the fillet operation
+      segments = wanted.map { |a, b| [world_cm_to_local(target, a), world_cm_to_local(target, b)] }
+      to_world = lambda { |p| point_to_cm(p.transform(target.transformation)) }
+      chains = edge_chains(segments, to_world)
+
+      before = solid_stats(target)
+      raise "##{target.entityID} is not a solid, so there is no material to cut" unless before[:manifold]
+
+      after = nil
+      committed = false
+      model.start_operation("MCP #{tool}", true)
       begin
-        # For each edge, create a fillet
-        result_edges.each do |edge|
-          # Get the faces connected to this edge
-          faces = edge.faces
-          next if faces.length < 2
-          
-          # Get the start and end points of the edge
-          start_point = edge.start.position
-          end_point = edge.end.position
-          
-          # Calculate the midpoint of the edge
-          midpoint = Geom::Point3d.new(
-            (start_point.x + end_point.x) / 2.0,
-            (start_point.y + end_point.y) / 2.0,
-            (start_point.z + end_point.z) / 2.0
-          )
-          
-          # Calculate the edge vector
-          edge_vector = end_point - start_point
-          edge_length = edge_vector.length
-          
-          # Create points for the fillet curve
-          fillet_points = []
-          
-          # Create a series of points along a circular arc
-          (0..segments).each do |i|
-            angle = Math::PI * i / segments
-            
-            # Calculate the point on the arc
-            x = midpoint.x + radius * Math.cos(angle)
-            y = midpoint.y + radius * Math.sin(angle)
-            z = midpoint.z
-            
-            fillet_points << Geom::Point3d.new(x, y, z)
+        chains.each do |chain|
+          # Found afresh for each chain: an earlier sweep may have split edges.
+          path = chain.map { |a, b| find_edge(entities, a, b, to_world) }
+          first = path.first
+          corner = chain.first[0]
+          where = "the edge from #{to_world.call(corner).inspect} cm"
+          vertex = [first.start, first.end].find { |v| v.position.distance(corner) < 0.01 }
+          along = vertex.position.vector_to(first.other_vertex(vertex).position).normalize
+
+          raise "#{where} is not between two faces, so not an edge of the solid" unless first.faces.length == 2
+          end_face = (vertex.faces - first.faces).find { |f| f.normal.parallel?(along) }
+          raise "#{where} does not end at a face square to it; only box-like edges are supported" unless end_face
+
+          # Into each face, away from the edge.
+          mid = Geom.linear_combination(0.5, first.start.position, 0.5, first.end.position)
+          v1, v2 = first.faces.map do |face|
+            v = (along * face.normal).normalize
+            face.classify_point(offset_point(mid, v, 0.01)) == Sketchup::Face::PointOutside ? v.reverse : v
           end
-          
-          # Create edges connecting the fillet points
-          (0...fillet_points.length - 1).each do |i|
-            result_group.entities.add_line(fillet_points[i], fillet_points[i+1])
+          if square_only && (v1 % v2).abs > 1e-3
+            raise "a fillet needs the two faces at #{where} to meet at a right angle"
           end
-          
-          # Create a face from the fillet points
-          if fillet_points.length >= 3
-            result_group.entities.add_face(fillet_points)
+
+          # Material at the corner, so the edge is convex and the profile fits.
+          inside = offset_point(offset_point(corner, v1, size * 0.1), v2, size * 0.1)
+          unless end_face.classify_point(inside) == Sketchup::Face::PointInside
+            raise "#{where} is an inside corner, or already cut, so there is nothing to take off"
           end
+
+          cut = yield(corner, v1, v2)
+          [cut.first, cut.last].each do |p|
+            if end_face.classify_point(p) == Sketchup::Face::PointOutside
+              raise "#{(size * 2.54).round(3)} cm is wider than a face at #{where}"
+            end
+          end
+
+          cut.length == 2 ? entities.add_line(*cut) : entities.add_curve(cut)
+          # The new line or arc splits the end face; the profile is the piece at the corner.
+          profile = entities.grep(Sketchup::Face).find do |f|
+            f.classify_point(inside) == Sketchup::Face::PointInside
+          end
+          raise "could not find the profile drawn at #{where}" unless profile
+          raise "Follow Me failed along #{where}" unless profile.followme(path)
         end
-        
-        # Clean up the original entity if requested
-        if params["delete_original"]
-          entity.erase! if entity.valid?
+
+        after = solid_stats(target)
+        raise "#{tool} left the part non-manifold. The model was left unchanged." unless after[:manifold]
+        if before[:volume_cm3] && after[:volume_cm3] && after[:volume_cm3] >= before[:volume_cm3]
+          raise "#{tool} removed no material (#{before[:volume_cm3]} -> " \
+                "#{after[:volume_cm3]} cm3). The model was left unchanged."
         end
-        
-        # Return the result
-        { 
-          success: true, 
-          id: result_group.entityID
-        }
-      rescue StandardError => e
-        log "Error in fillet_edges: #{e.message}"
-        log e.backtrace.join("\n")
-        
-        # Clean up the result group if there was an error
-        result_group.erase! if result_group.valid?
-        
-        raise
+
+        model.commit_operation
+        committed = true
+      ensure
+        (model.abort_operation rescue nil) unless committed
       end
+
+      {
+        success: true,
+        result: {
+          id: target.entityID,
+          edges: segments.length,
+          removed_cm3: (before[:volume_cm3] && after[:volume_cm3] ?
+                        (before[:volume_cm3] - after[:volume_cm3]).round(3) : nil),
+          before: before,
+          after: after
+        }
+      }
+    end
+
+    # The edge of entities running between two local points, either way round.
+    def find_edge(entities, a, b, to_world)
+      edge = entities.grep(Sketchup::Edge).find do |e|
+        s = e.start.position
+        t = e.end.position
+        (s.distance(a) < 0.01 && t.distance(b) < 0.01) ||
+          (s.distance(b) < 0.01 && t.distance(a) < 0.01)
+      end
+      raise "no edge of the part runs from #{to_world.call(a).inspect} to #{to_world.call(b).inspect} cm" unless edge
+      edge
+    end
+
+    # Group edges, each [a, b], into paths of edges that meet end to end. Each
+    # path is ordered from one end, and every edge in it runs [from, to].
+    def edge_chains(segments, to_world)
+      key = lambda { |p| [p.x, p.y, p.z].map { |v| (v * 100).round } }
+      at = Hash.new { |h, k| h[k] = [] }
+      segments.each_with_index { |(a, b), i| at[key.call(a)] << i; at[key.call(b)] << i }
+      crowded = segments.inject([]) { |all, s| all + s }.find { |p| at[key.call(p)].length > 2 }
+      if crowded
+        raise "more than two of the edges meet at #{to_world.call(crowded).inspect} cm; " \
+              "sweep each run of edges in its own call"
+      end
+
+      left = (0...segments.length).to_a
+      chains = []
+      until left.empty?
+        # Start at an end that meets no other edge, if there is one.
+        start = left.find { |i| segments[i].any? { |p| at[key.call(p)].length == 1 } } || left.first
+        a, b = segments[start]
+        a, b = b, a if at[key.call(a)].length > 1 && at[key.call(b)].length == 1
+        chain = [[a, b]]
+        left.delete(start)
+        loop do
+          tip = chain.last[1]
+          nxt = at[key.call(tip)].find { |i| left.include?(i) }
+          break unless nxt
+          left.delete(nxt)
+          c, d = segments[nxt]
+          chain << (key.call(c) == key.call(tip) ? [c, d] : [d, c])
+        end
+        chains << chain
+      end
+      chains
     end
     
     # ──────────────────────────────────────────────────────────────────
@@ -3035,11 +3028,29 @@ module SU_MCP
       data
     end
 
-    # snapshot({ "width": 1600, "height": 1000, "camera": {...optional...}, "antialias": true })
-    # Renders the current view to a temp PNG and returns the absolute path
-    # plus width/height. Base64 encoding skipped by default (large payload).
+    # Direction from the target to the eye, and the camera's up, for each
+    # standard view. Front looks along +Y, as SketchUp's own Front view does.
+    STANDARD_VIEWS = {
+      "iso"    => [[1, -1, 1],  [0, 0, 1]],
+      "front"  => [[0, -1, 0],  [0, 0, 1]],
+      "back"   => [[0, 1, 0],   [0, 0, 1]],
+      "left"   => [[-1, 0, 0],  [0, 0, 1]],
+      "right"  => [[1, 0, 0],   [0, 0, 1]],
+      "top"    => [[0, 0, 1],   [0, 1, 0]],
+      "bottom" => [[0, 0, -1],  [0, 1, 0]]
+    }
+
+    # snapshot({ "width": 1600, "height": 1000, "camera": {...optional...},
+    #            "view": "iso", "zoom": "extents" | "selection" | [ids],
+    #            "antialias": true })
+    # Renders to a temp PNG and returns the absolute path plus width/height.
+    # Base64 encoding skipped by default (large payload).
+    #
+    # view and zoom frame the shot without any camera maths, and put the
+    # user's camera back afterwards. camera, given alone, is left set.
     def snapshot(params)
       params ||= {}
+      reject_unknown_params!(params, %w[width height camera antialias compression path view zoom], "snapshot")
       width  = (params["width"]  || 1600).to_i
       height = (params["height"] || 1000).to_i
       antialias = params["antialias"] != false
@@ -3049,27 +3060,93 @@ module SU_MCP
       model = Sketchup.active_model
       view = model.active_view
 
-      if params["camera"]
-        cam_p = params["camera"]
-        # Camera coordinates are centimetres, matching measure and the rest of
-        # the tool boundary. Geom::Point3d takes inches, so convert. Previously
-        # these were passed straight through as inches, which silently placed
-        # the camera ~2.5x too close -- often inside the model, producing a
-        # render of the inside of a wall with no indication anything was wrong.
-        # Pass units: "in" to supply SketchUp internal units instead.
-        to_inches = (cam_p["units"].to_s.downcase == "in") ? 1.0 : (1.0 / 2.54)
-        eye    = point_from(cam_p["eye"], to_inches)    if cam_p["eye"]
-        target = point_from(cam_p["target"], to_inches) if cam_p["target"]
-        up_v   = Geom::Vector3d.new(*cam_p["up"])    if cam_p["up"]
-        persp  = cam_p.fetch("perspective", true)
-        fov    = cam_p["fov"] || 50.0
-        if eye && target && up_v
-          view.camera = Sketchup::Camera.new(eye, target, up_v, persp, fov)
-        end
+      view_name = params["view"] && params["view"].to_s.downcase
+      if view_name && !STANDARD_VIEWS.key?(view_name)
+        raise "view must be one of #{STANDARD_VIEWS.keys.join(', ')}, got #{params['view'].inspect}"
       end
+      if view_name && params["camera"]
+        raise "Pass view or camera, not both: view sets the camera itself"
+      end
+      # Resolved before the camera moves, so a bad id changes nothing.
+      zoom_to = params["zoom"].nil? ? nil : zoom_targets(model, params["zoom"])
+      framed = view_name || !params["zoom"].nil?
+      saved = framed ? copy_camera(view.camera) : nil
 
-      view.write_image(path, width, height, antialias, compression)
+      begin
+        if params["camera"]
+          cam_p = params["camera"]
+          # Camera coordinates are centimetres, matching measure and the rest of
+          # the tool boundary. Geom::Point3d takes inches, so convert. Previously
+          # these were passed straight through as inches, which silently placed
+          # the camera ~2.5x too close -- often inside the model, producing a
+          # render of the inside of a wall with no indication anything was wrong.
+          # Pass units: "in" to supply SketchUp internal units instead.
+          to_inches = (cam_p["units"].to_s.downcase == "in") ? 1.0 : (1.0 / 2.54)
+          eye    = point_from(cam_p["eye"], to_inches)    if cam_p["eye"]
+          target = point_from(cam_p["target"], to_inches) if cam_p["target"]
+          up_v   = Geom::Vector3d.new(*cam_p["up"])    if cam_p["up"]
+          persp  = cam_p.fetch("perspective", true)
+          fov    = cam_p["fov"] || 50.0
+          if eye && target && up_v
+            view.camera = Sketchup::Camera.new(eye, target, up_v, persp, fov)
+          end
+        end
+
+        if view_name
+          # Point the camera the right way; the zoom below sets the distance.
+          # Elevations and plans are orthographic so they measure true.
+          bounds = Geom::BoundingBox.new
+          if zoom_to
+            zoom_to.each { |e| bounds.add(e.bounds) }
+          else
+            bounds.add(model.bounds)
+          end
+          centre = bounds.empty? ? Geom::Point3d.new(0, 0, 0) : bounds.center
+          direction, up = STANDARD_VIEWS[view_name]
+          direction = Geom::Vector3d.new(*direction).normalize
+          eye = centre.offset(direction, [bounds.diagonal, 100.0].max * 2)
+          view.camera = Sketchup::Camera.new(eye, centre, Geom::Vector3d.new(*up), view_name == "iso")
+        end
+
+        if framed
+          zoom_to ? view.zoom(zoom_to) : view.zoom_extents
+        end
+
+        view.write_image(path, width, height, antialias, compression)
+      ensure
+        view.camera = saved if saved
+      end
       { success: true, result: { path: path, width: width, height: height } }
+    end
+
+    # What a snapshot zooms to: nil for the whole model, else the entities.
+    def zoom_targets(model, zoom)
+      return nil if zoom == "extents"
+      if zoom == "selection"
+        picked = model.selection.to_a
+        raise "zoom is \"selection\" but nothing is selected" if picked.empty?
+        return picked
+      end
+      unless zoom.is_a?(Array) && !zoom.empty?
+        raise "zoom must be \"extents\", \"selection\" or a list of entity ids, got #{zoom.inspect}"
+      end
+      zoom.map do |raw|
+        id = raw.to_s.gsub('"', '')
+        entity = model.find_entity_by_id(id.to_i)
+        unless entity && entity.respond_to?(:bounds)
+          raise "zoom: entity ##{id} not found, so the frame would not show it"
+        end
+        entity
+      end
+    end
+
+    # A detached copy: View#camera is live, so holding it would not keep the
+    # old view once the camera moves.
+    def copy_camera(camera)
+      fov = camera.perspective? ? camera.fov : 30.0
+      copy = Sketchup::Camera.new(camera.eye, camera.target, camera.up, camera.perspective?, fov)
+      copy.height = camera.height unless camera.perspective?
+      copy
     end
 
     # list_definitions({ "name_match": "Sofa", "include_bounds": true })

@@ -56,6 +56,9 @@ jobs:
       - name: Return value tests
         run: ruby tests/test_return_values.rb
 
+      - name: Snapshot, material and part tests
+        run: ruby tests/test_snapshot_and_material.rb
+
       # Catches a malformed archive layout before a tag does. SketchUp needs
       # the loader, main.rb and extension.json at the archive root; nesting
       # them one level deeper installs silently and then does nothing.

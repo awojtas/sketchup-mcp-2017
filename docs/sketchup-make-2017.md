@@ -143,3 +143,5 @@ Still to confirm on a real install:
 4. `eval_ruby` raising an error — does it propagate cleanly rather than killing the connection?
 5. The v2.0.0 tools: `batch`, `snapshot`, `measure`, `select`, `list_definitions`, `list_instances`, `units_info`, `undo_last`, `transaction`.
 6. macOS Make 2017 — untried. The `tmpdir` fix is macOS-specific and unexercised.
+7. `chamfer_edges` and `fillet_edges` — written without a SketchUp to run them. Does Follow Me remove the profile along the edge, and mitre the corners of a closed loop of edges?
+8. `snapshot` with `view` and `zoom` — is the render framed, or does it catch the previous camera mid-transition?
