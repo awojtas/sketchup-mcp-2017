@@ -1248,6 +1248,7 @@ def compare_skp(ctx: Context, path: str, container_id: Optional[int] = None) -> 
     Args:
         path:         absolute path to the .skp, on the machine running SketchUp.
                       It must be saved in SketchUp 2017 format or older.
+                      It may be the open model's own file, as just saved.
         container_id: compare only this group or component (as one top-level
                       entity) against the whole file. Omit for the whole model.
 

@@ -136,8 +136,16 @@ class FakeEntities < Array
 end
 
 class FakeDefinitions < Array
-  attr_accessor :file
-  def load(_path); file.call; end
+  attr_accessor :file, :loaded_from
+  # Like SketchUp, refuses the open model's own file.
+  def load(path)
+    if !$model.path.empty? && File.identical?(path, $model.path)
+      raise ArgumentError, "You cannot insert a component or model into itself."
+    end
+    @loaded_from = path
+    raise "the copy is gone already" unless File.file?(path)
+    file.call
+  end
   # Like the real one, a single pass: what a removed definition used only
   # becomes unused, and is left for the next pass.
   def purge_unused
@@ -162,7 +170,9 @@ end
 
 class FakeModel
   attr_reader :entities, :definitions, :materials, :layers, :operations
+  attr_accessor :path
   def initialize
+    @path = ""
     @entities = FakeEntities.new
     @definitions = FakeDefinitions.new
     @materials = FakeList.new
@@ -386,6 +396,27 @@ begin
 rescue RuntimeError => e
   check("refuses a file already loaded as a definition", e.message.include?("already in this model"), e.message)
   check("and leaves that definition alone", already.valid?)
+end
+
+# Straight after model.save, the path is the open model's own file.
+compare_fixture(oak, 758)
+$model.path = File.join(File.dirname(skp), ".", File.basename(skp))
+own = server.send(:compare_skp, "path" => skp)[:result]
+copy = $model.definitions.loaded_from
+check("the open model's own file is compared, from a copy", own[:match] && copy != skp, [copy, own].inspect)
+check("the copy keeps the file's name", File.basename(copy) == File.basename(skp), copy)
+check("and is deleted afterwards", !File.exist?(copy) && !File.exist?(File.dirname(copy)), copy)
+check("the file itself is untouched", File.file?(skp))
+
+compare_fixture(oak, 758)
+$model.path = skp
+$model.definitions.file = lambda { raise "unreadable" }
+begin
+  server.send(:compare_skp, "path" => skp)
+  check("a failed load of the copy raises", false, "it compared")
+rescue RuntimeError
+  copy = $model.definitions.loaded_from
+  check("and still deletes the copy", !File.exist?(File.dirname(copy)), copy)
 end
 
 [[{ "path" => File.join(Dir.tmpdir, "no_such_bench.skp") }, "no file at"], [{ "path" => __FILE__ }, "not a .skp"],
