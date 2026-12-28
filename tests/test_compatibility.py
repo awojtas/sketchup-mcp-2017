@@ -34,6 +34,7 @@ class FakeExtension:
         self.info = info
         self.calls = []
         self.conns = []
+        self.dropped = set()
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.port = self.listener.getsockname()[1]
         threading.Thread(target=self._accept, daemon=True).start()
@@ -50,6 +51,10 @@ class FakeExtension:
     def _serve(self, conn):
         try:
             for line in conn.makefile("r"):
+                # A shut-down socket can still deliver data sent after it (Windows
+                # does), but a restarted SketchUp never reads the old connection.
+                if conn in self.dropped:
+                    return
                 request = json.loads(line)
                 name = request["params"]["name"]
                 self.calls.append(name)
@@ -61,6 +66,7 @@ class FakeExtension:
 
     def drop_clients(self):
         for conn in self.conns:
+            self.dropped.add(conn)
             conn.shutdown(socket.SHUT_RDWR)
 
 
