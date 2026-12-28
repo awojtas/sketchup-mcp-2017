@@ -3144,7 +3144,7 @@ module SU_MCP
       raise "No active model" unless model
       want_def = params["definition_name"]
       limit = (params["limit"] || 500).to_i
-      bb_filter = params["bounds"]
+      bb_filter = bb_filter_inches(params["bounds"])
 
       collected = []
       walker = lambda do |ents|
@@ -3184,17 +3184,23 @@ module SU_MCP
       { success: true, result: { count: collected.size, instances: collected, truncated: collected.size >= limit } }
     end
 
-    # The filter is in centimetres; SketchUp's bounds are in inches.
-    def pass_bb_filter?(bb, filter)
-      return true unless filter
+    # The bounds filter arrives in centimetres; SketchUp's bounds are inches.
+    # Checked before the walk, so a malformed filter is refused even when
+    # there is nothing to test it against.
+    def bb_filter_inches(filter)
+      return nil if filter.nil?
       min, max = filter.is_a?(Hash) ? [filter["min"], filter["max"]] : []
       valid = [min, max].all? do |p|
         p.is_a?(Array) && p.length == 3 && p.all? { |v| v.is_a?(Numeric) }
       end
       raise "list_instances: bounds must be {\"min\": [x,y,z], \"max\": [x,y,z]} " \
             "in centimetres, got #{filter.inspect}" unless valid
-      min = min.map { |v| v / 2.54 }
-      max = max.map { |v| v / 2.54 }
+      [min.map { |v| v / 2.54 }, max.map { |v| v / 2.54 }]
+    end
+
+    def pass_bb_filter?(bb, filter)
+      return true unless filter
+      min, max = filter
       !(bb.max.x < min[0] || bb.min.x > max[0] ||
         bb.max.y < min[1] || bb.min.y > max[1] ||
         bb.max.z < min[2] || bb.min.z > max[2])

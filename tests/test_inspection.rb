@@ -89,6 +89,13 @@ begin
 rescue RuntimeError => e
   check("a bounds filter missing max is refused, not ignored", e.message.include?("bounds"), e.message)
 end
+model.entities.replace([])
+begin
+  server.send(:list_instances, "bounds" => { "min" => [0, 0, 0] })
+  check("a bad bounds filter is refused on an empty model too", false, "no error")
+rescue RuntimeError => e
+  check("a bad bounds filter is refused on an empty model too", e.message.include?("bounds"), e.message)
+end
 
 # ── #49: check_model, parts that touch ──────────────────────────────────
 up   = Vec.new(0, 0, 1)
