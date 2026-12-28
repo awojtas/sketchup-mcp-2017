@@ -1145,10 +1145,17 @@ module SU_MCP
       scale = (params["units"].to_s.downcase == "in") ? 1.0 : (1.0 / 2.54)
       pos  = (params["position"]   || [0, 0, 0]).map { |v| v.to_f * scale }
       dims = (params["dimensions"] || [1, 1, 1]).map { |v| v.to_f * scale }
+
+      # Each shape is drawn at its group's own origin and the group is then
+      # placed, so that position_cm is where the part is. Drawn in place
+      # instead, the origin stayed at 0,0,0 and transform_component's absolute
+      # "position" missed by however far away the part was created.
+      placement = Geom::Transformation.translation(Geom::Vector3d.new(pos[0], pos[1], pos[2]))
       
       case params["type"]
       when "cube"
         log "Creating cube at position #{pos.inspect} with dimensions #{dims.inspect}"
+        pos = [0.0, 0.0, 0.0]
         
         begin
           group = entities.add_group
@@ -1165,6 +1172,8 @@ module SU_MCP
           extrude_up(face, dims[2])
           log "Pushed/pulled face by #{dims[2]}"
           
+          group.transformation = placement
+
           result = { 
             id: group.entityID,
             success: true
@@ -1178,6 +1187,7 @@ module SU_MCP
         end
       when "cylinder"
         log "Creating cylinder at position #{pos.inspect} with dimensions #{dims.inspect}"
+        pos = [0.0, 0.0, 0.0]
         
         begin
           # Create a group to contain the cylinder
@@ -1208,6 +1218,8 @@ module SU_MCP
           # Extrude the face to create the cylinder
           extrude_up(face, height)
           
+          group.transformation = placement
+
           result = { 
             id: group.entityID,
             success: true
@@ -1221,6 +1233,7 @@ module SU_MCP
         end
       when "sphere"
         log "Creating sphere at position #{pos.inspect} with dimensions #{dims.inspect}"
+        pos = [0.0, 0.0, 0.0]
         
         begin
           # Create a group to contain the sphere
@@ -1270,6 +1283,8 @@ module SU_MCP
             end
           end
           
+          group.transformation = placement
+
           result = { 
             id: group.entityID,
             success: true
@@ -1283,6 +1298,7 @@ module SU_MCP
         end
       when "cone"
         log "Creating cone at position #{pos.inspect} with dimensions #{dims.inspect}"
+        pos = [0.0, 0.0, 0.0]
         
         begin
           # Create a group to contain the cone
@@ -1318,6 +1334,8 @@ module SU_MCP
             group.entities.add_face(circle_points[i], circle_points[j], apex)
           end
           
+          group.transformation = placement
+
           result = { 
             id: group.entityID,
             success: true
