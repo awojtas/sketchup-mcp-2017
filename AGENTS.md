@@ -115,6 +115,8 @@ To preserve tokens for actual problem-solving:
 
 The repo owner has authorised agents to merge their own PRs here without asking, provided CI is green. Squash-merge and delete the branch. `main` is protected by a ruleset, so everything still goes through a PR — direct pushes to `main` are rejected.
 
+The ruleset also requires the CI `extension` and `client` checks, so a red PR cannot merge. `check-docs` is deliberately not required: it is path-filtered, and a required check that never runs blocks the PR forever. To revert, delete the "Require status checks" rule under Settings > Rules > Rulesets.
+
 This authorisation covers **this** repo and the owner's other personal repos. It does not extend to `mhyrr/sketchup-mcp` upstream or any repo the owner doesn't control — contributions there follow the normal review process.
 
 ### Fork discipline
