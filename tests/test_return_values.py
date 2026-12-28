@@ -68,6 +68,22 @@ def main():
         out = json.loads(run(tool, after, **args))
         check(f"{tool.__name__}: result is the entity", out == {"success": True, "result": after}, repr(out))
 
+    print("\nverbose reaches the extension only when asked for")
+    for tool, args in [
+        (server.create_finger_joint, {"board1_id": 1, "board2_id": 2}),
+        (server.create_mortise_tenon, {"mortise_id": 1, "tenon_id": 2}),
+        (server.create_dovetail, {"tail_id": 1, "pin_id": 2}),
+        (server.check_model, {}),
+    ]:
+        sent = []
+        conn = FakeConnection({})
+        conn.send_command = lambda **kw: sent.append(kw["params"]["arguments"]) or {"structured": {}}
+        server.get_sketchup_connection = lambda: conn
+        tool(SimpleNamespace(request_id=1), **args)
+        tool(SimpleNamespace(request_id=1), verbose=True, **args)
+        check(f"{tool.__name__}: off by default, on when asked",
+              "verbose" not in sent[0] and sent[1].get("verbose") is True, repr(sent))
+
     print()
     if failures:
         print(f"{len(failures)} FAILED")

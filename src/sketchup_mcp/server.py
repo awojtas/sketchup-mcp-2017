@@ -30,7 +30,7 @@ logger.info("SketchupMCP Server %s starting up", __version__)
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 6
+PROTOCOL = 7
 
 
 # ───── Typed errors ───────────────────────────────────────────────────────
@@ -597,6 +597,7 @@ def create_finger_joint(
     board2_id: int,
     fingers: int = 5,
     across: Optional[str] = None,
+    verbose: bool = False,
 ) -> str:
     """Cut a finger (box) joint between two boards.
 
@@ -612,6 +613,7 @@ def create_finger_joint(
         across:     "x", "y" or "z" -- the axis the fingers alternate along.
                     Defaults to the wider of the two axes the boards do not
                     meet along, which is the board's width in normal use.
+        verbose:    also return each board's full stats before and after.
 
     Works without SketchUp Pro: every cut is a profile pushed into a face.
 
@@ -619,10 +621,14 @@ def create_finger_joint(
     that is checked before anything is committed -- so a joint that would
     leave a gap, cut the wrong board, or have the halves interpenetrate
     fails and leaves the model untouched rather than looking plausible.
+
+    Returns each board's removed_cm3, manifold and volume_cm3.
     """
     args = {"board1_id": board1_id, "board2_id": board2_id, "fingers": fingers}
     if across is not None:
         args["across"] = across
+    if verbose:
+        args["verbose"] = True
     return _call(ctx, "create_finger_joint", args)
 
 
@@ -634,6 +640,7 @@ def create_mortise_tenon(
     width: Optional[float] = None,
     height: Optional[float] = None,
     across: Optional[str] = None,
+    verbose: bool = False,
 ) -> str:
     """Cut a mortise and tenon joint between two boards.
 
@@ -650,12 +657,15 @@ def create_mortise_tenon(
         height:     tenon thickness in CENTIMETRES. Defaults to a third of
                     the joint's extent, the usual rule of thumb.
         across:     "x", "y" or "z" -- which axis `width` is measured along.
+        verbose:    also return each board's full stats before and after.
 
     Roles are bound to the ids you give, not to where the boards sit: the
     socket goes into mortise_id whichever side of the joint it is on.
 
     Works without SketchUp Pro. Verified before commit: the two boards must
     together fill the overlap exactly once, or nothing is changed.
+
+    Returns each board's removed_cm3, manifold and volume_cm3.
     """
     args = {"mortise_id": mortise_id, "tenon_id": tenon_id}
     if width is not None:
@@ -664,6 +674,8 @@ def create_mortise_tenon(
         args["height"] = height
     if across is not None:
         args["across"] = across
+    if verbose:
+        args["verbose"] = True
     return _call(ctx, "create_mortise_tenon", args)
 
 
@@ -675,6 +687,7 @@ def create_dovetail(
     tails: int = 2,
     angle: float = 10.0,
     across: Optional[str] = None,
+    verbose: bool = False,
 ) -> str:
     """Cut a through dovetail joint between two boards.
 
@@ -692,20 +705,26 @@ def create_dovetail(
         angle:    splay in DEGREES, 0 to 45. 10 is a common hardwood angle;
                   softwood is usually a little steeper.
         across:   "x", "y" or "z" -- the axis the tails are spaced along.
+        verbose:  also return each board's full stats before and after.
 
     The taper lies in the plane of the boards' faces, so each cut is still
     a flat profile pushed through the thickness -- no SketchUp Pro needed.
 
     Verified before commit: the two boards must together fill the overlap
     exactly once, or the model is left untouched.
+
+    Returns each board's removed_cm3, manifold and volume_cm3.
     """
     args = {"tail_id": tail_id, "pin_id": pin_id, "tails": tails, "angle": angle}
     if across is not None:
         args["across"] = across
+    if verbose:
+        args["verbose"] = True
     return _call(ctx, "create_dovetail", args)
 
 @mcp.tool()
-def check_model(ctx: Context, limit: int = 50, max_faces: int = 4000) -> str:
+def check_model(ctx: Context, limit: int = 50, max_faces: int = 4000,
+                verbose: bool = False) -> str:
     """Find modelling faults that measure correctly but render wrongly.
 
     **coplanar overlaps** -- two faces on the same plane covering the same
@@ -743,14 +762,18 @@ def check_model(ctx: Context, limit: int = 50, max_faces: int = 4000) -> str:
     Args:
         limit:     maximum findings to return per category.
         max_faces: stop after this many faces, for very large models.
+        verbose:   always include the notes explaining each category. They
+                   otherwise come only with a category that has findings.
 
     The overlap test samples points across the region where two faces' bounds
     meet; a point inside BOTH faces proves the same area is covered twice. It
     can miss a very thin sliver, so a clean result is good evidence rather
     than a proof.
     """
-    return _call(ctx, "check_model", {"limit": limit, "max_faces": max_faces},
-                 timeout=LONG_TIMEOUT)
+    args: Dict[str, Any] = {"limit": limit, "max_faces": max_faces}
+    if verbose:
+        args["verbose"] = True
+    return _call(ctx, "check_model", args, timeout=LONG_TIMEOUT)
 
 
 @mcp.tool()
@@ -967,7 +990,8 @@ def _call(ctx: Context, tool: str, args: Optional[Dict[str, Any]] = None,
         # Prefer the structured payload if present, else the text.
         structured = result.get("structured")
         if structured is not None:
-            return json.dumps({"success": True, "result": structured})
+            return json.dumps({"success": True, "result": structured},
+                              separators=(",", ":"), ensure_ascii=False)
         text = _text_of(result)
         return json.dumps({"success": True, "result": text})
     except SketchupServerNotRunningError as e:
@@ -1004,6 +1028,8 @@ def batch(ctx: Context, calls: List[Dict[str, Any]],
         wrap_undo: Wrap the whole batch in start_operation/commit_operation.
         undo_name: Label for the undo history entry.
         stop_on_error: If True, abort the whole batch on first failure.
+
+    Each entry in results carries the call's result as that tool returns it.
     """
     return _call(ctx, "batch",
                  {"calls": calls, "wrap_undo": wrap_undo,
@@ -1019,7 +1045,11 @@ def undo_last(ctx: Context, steps: int = 1) -> str:
 
 @mcp.tool()
 def measure(ctx: Context, id: int) -> str:
-    """Return bounds (cm), position, material, and class for an entity by id."""
+    """Return bounds (cm), position, material, and class for an entity by id.
+
+    Groups and components also get manifold and volume_cm3, as the editing
+    tools return them.
+    """
     return _call(ctx, "measure", {"id": id})
 
 

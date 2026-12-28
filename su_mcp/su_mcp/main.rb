@@ -40,7 +40,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 6
+    PROTOCOL = 7
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -842,9 +842,10 @@ module SU_MCP
       model = Sketchup.active_model
       raise "No active model" unless model
 
-      reject_unknown_params!(params, %w[limit max_faces], "check_model")
+      reject_unknown_params!(params, %w[limit max_faces verbose], "check_model")
       limit = (params["limit"] || 50).to_i
       max_faces = (params["max_faces"] || 4000).to_i
+      verbose = params["verbose"] == true
 
       entries = each_world_face(model)
       truncated_scan = entries.length > max_faces
@@ -929,47 +930,56 @@ module SU_MCP
                          bounds_cm: solid_stats(e)[:bounds_cm] }
       end
 
+      coplanar = {
+        count: overlaps.length,
+        shown: [overlaps.length, limit].min,
+        by_design_ignored: by_design,
+        touching_ignored: touching,
+        pairs: overlaps[0, limit]
+      }
+      shells = { count: open_shells.length, items: open_shells[0, limit] }
+
+      # The notes run to a paragraph each, and the tool is meant to be run
+      # after every change, so they come only with something to act on.
+      if verbose || overlaps.any?
+        coplanar.merge!(
+          note: "Two faces on the same plane covering the same area. The " \
+                "depth buffer has no way to order them, so the surface " \
+                "flickers between them as the camera moves. Usually one is " \
+                "loose geometry drawn on top of a face inside a group. Fix " \
+                "by deleting whichever is redundant, or by moving the " \
+                "stray face into the group so SketchUp can merge it. Do NOT " \
+                "nudge one off the plane: that leaves two surfaces with a " \
+                "gap between them, which still measures and exports wrongly.",
+          by_design_note: "by_design_ignored counts pairs where exactly one " \
+                "face sits inside a glue-to component -- a window or door " \
+                "stuck to a wall. Those are MEANT to be coplanar with the " \
+                "face they are glued to, and SketchUp snaps them back if " \
+                "you move them, so they are not faults. A reported pair " \
+                "carries glued on each side; where that is true, move the " \
+                "component within its plane or delete it, never merge it " \
+                "into its host.",
+          touching_note: "touching_ignored counts back-to-back faces of two " \
+                "closed solids -- parts in contact, like stacked posts or " \
+                "the mating faces of a joint. Each face is buried against " \
+                "the other solid, so nothing flickers. Solids that overlap " \
+                "flush, facing the same way, are still reported. Parts that " \
+                "share volume without a common face are not detected."
+        )
+      end
+      if verbose || open_shells.any?
+        shells[:note] = "Groups with several faces that do not close into a solid. " \
+                        "They report no volume and cannot take part in solid " \
+                        "operations or a clean export."
+      end
+
       {
         success: true,
         result: {
           faces_scanned: entries.length,
           scan_truncated: truncated_scan,
-          coplanar_overlaps: {
-            count: overlaps.length,
-            shown: [overlaps.length, limit].min,
-            by_design_ignored: by_design,
-            touching_ignored: touching,
-            note: "Two faces on the same plane covering the same area. The " \
-                  "depth buffer has no way to order them, so the surface " \
-                  "flickers between them as the camera moves. Usually one is " \
-                  "loose geometry drawn on top of a face inside a group. Fix " \
-                  "by deleting whichever is redundant, or by moving the " \
-                  "stray face into the group so SketchUp can merge it. Do NOT " \
-                  "nudge one off the plane: that leaves two surfaces with a " \
-                  "gap between them, which still measures and exports wrongly.",
-            by_design_note: "by_design_ignored counts pairs where exactly one " \
-                  "face sits inside a glue-to component -- a window or door " \
-                  "stuck to a wall. Those are MEANT to be coplanar with the " \
-                  "face they are glued to, and SketchUp snaps them back if " \
-                  "you move them, so they are not faults. A reported pair " \
-                  "carries glued on each side; where that is true, move the " \
-                  "component within its plane or delete it, never merge it " \
-                  "into its host.",
-            touching_note: "touching_ignored counts back-to-back faces of two " \
-                  "closed solids -- parts in contact, like stacked posts or " \
-                  "the mating faces of a joint. Each face is buried against " \
-                  "the other solid, so nothing flickers. Solids that overlap " \
-                  "flush, facing the same way, are still reported. Parts that " \
-                  "share volume without a common face are not detected.",
-            pairs: overlaps[0, limit]
-          },
-          open_shells: {
-            count: open_shells.length,
-            note: "Groups with several faces that do not close into a solid. " \
-                  "They report no volume and cannot take part in solid " \
-                  "operations or a clean export.",
-            items: open_shells[0, limit]
-          }
+          coplanar_overlaps: coplanar,
+          open_shells: shells
         }
       }
     end
@@ -2460,7 +2470,7 @@ module SU_MCP
     def build_joint(params, name, id_keys, extra_keys, enters)
       model = Sketchup.active_model
       raise "No active model" unless model
-      reject_unknown_params!(params, id_keys + extra_keys, name)
+      reject_unknown_params!(params, id_keys + extra_keys + %w[verbose], name)
 
       role_a, role_b = id_keys.map { |k| k.sub(/_id\z/, "") }
       a = resolve_solid(model, params[id_keys[0]], role_a)
@@ -2572,12 +2582,12 @@ module SU_MCP
             depth_cm: (j1 - j0).round(3),
             overlap_cm3: overlap_volume.round(3),
             cuts: cuts.length,
-            boards: [
-              { id: a.entityID, role: role_a, before: before_a, after: after_a,
-                removed_cm3: (before_a[:volume_cm3] - after_a[:volume_cm3]).round(3) },
-              { id: b.entityID, role: role_b, before: before_b, after: after_b,
-                removed_cm3: (before_b[:volume_cm3] - after_b[:volume_cm3]).round(3) }
-            ]
+            boards: [[a, role_a, before_a, after_a], [b, role_b, before_b, after_b]].map { |board, role, before, after|
+              summary = { id: board.entityID, role: role,
+                          removed_cm3: (before[:volume_cm3] - after[:volume_cm3]).round(3),
+                          manifold: after[:manifold], volume_cm3: after[:volume_cm3] }
+              params["verbose"] == true ? summary.merge(before: before, after: after) : summary
+            }
           }
         }
       ensure
@@ -2945,8 +2955,12 @@ module SU_MCP
               results << { index: i, success: false, error: msg }
               raise "batch[#{i}] failed: #{msg}" if stop_on_error
             else
-              payload = resp[:result] || resp["result"]
-              results << { index: i, success: true, result: payload }
+              # The sub-response carries its payload twice, as JSON text and
+              # as a Hash. Passing both on sent every result escaped, then
+              # again, so keep one.
+              payload = resp[:result]
+              value = payload.key?(:structured) ? payload[:structured] : payload[:content][0][:text]
+              results << { index: i, success: true, result: value }
             end
           rescue StandardError => e
             results << { index: i, success: false, error: e.message }
@@ -3041,7 +3055,7 @@ module SU_MCP
       entity = model.find_entity_by_id(entity_id)
       raise "No entity with id=#{entity_id}" unless entity
 
-      { success: true, result: measure_data(entity) }
+      { success: true, result: after_state(entity) }
     end
 
     # What measure reports. The tools that create or change an entity return
