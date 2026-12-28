@@ -1008,6 +1008,17 @@ def eval_ruby(
     valid. `Sketchup::Entities` has no `subtract` at all -- only groups and
     component instances do.
 
+    Build scripts: `SU_MCP::Build` runs the tools' own geometry code, so a
+    script needn't re-implement it. Lengths are cm, or mm with `units: "mm"`;
+    parts are entities or entityIDs, and each call returns entities:
+    `part(name, position, size, type:, material:, component:)`,
+    `bore(part, centre, normal, diameter, depth)`, `pocket(part, points,
+    depth)`, `mortise_tenon(mortise, tenon, width:, height:, across:)`,
+    `dovetail(tail, pin, tails:, angle:, across:)`, `finger_joint(a, b,
+    fingers:, across:)`, `instance(definition, position, rotation:, mirror:,
+    name:)`. Each checks and refuses as its tool does, the calls join this
+    operation, and a failed one undoes the whole script.
+
     Constants defined here do NOT leak between calls (each call gets its own
     module scope), and neither do local variables. Pass state via entityIDs.
 
