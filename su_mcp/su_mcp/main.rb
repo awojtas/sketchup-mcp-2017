@@ -40,7 +40,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 12
+    PROTOCOL = 13
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -525,6 +525,8 @@ module SU_MCP
           create_dovetail(args)
         when "create_finger_joint"
           create_finger_joint(args)
+        when "create_dowel_joint"
+          create_dowel_joint(args)
         when "create_text"
           create_text(args)
         when "create_components"
@@ -3114,28 +3116,10 @@ module SU_MCP
       pushpull_into(face, entities, depth_cm / 2.54)
     end
 
-    # Shared driver: work out the joint frame, run the cuts inside one
-    # operation, and verify the result before committing.
-    #
-    # The post-condition that matters is the volume identity. After any of
-    # these joints the two boards must between them fill the overlap region
-    # exactly once, so:
-    #
-    #   volume(a) + volume(b) == before(a) + before(b) - volume(overlap)
-    #
-    # That single identity catches material added instead of removed, cuts
-    # placed on the wrong board, cuts that missed the overlap, gaps, and
-    # the two halves interpenetrating -- every failure mode the old
-    # implementations shipped with.
-    #
-    # `enters` lists the roles whose end may define the joint, in order of
-    # preference: a tenon has to be the end of the tenon board, but fingers
-    # can follow either.
-    def build_joint(params, name, id_keys, extra_keys, enters)
-      model = Sketchup.active_model
-      raise "No active model" unless model
-      reject_unknown_params!(params, id_keys + extra_keys + %w[verbose all_instances make_unique], name)
-
+    # The two boards a joint is cut into, what editing each does to its other
+    # copies, and their stats before the cut. Refuses anything that is not
+    # two distinct manifold solids.
+    def joint_boards(model, params, name, id_keys)
       role_a, role_b = id_keys.map { |k| k.sub(/_id\z/, "") }
       a = resolve_solid(model, params[id_keys[0]], role_a)
       b = resolve_solid(model, params[id_keys[1]], role_b)
@@ -3159,6 +3143,33 @@ module SU_MCP
                 "cut into it would be undefined. Fix the geometry first."
         end
       end
+      [a, b, shared, before_a, before_b]
+    end
+
+    # Shared driver: work out the joint frame, run the cuts inside one
+    # operation, and verify the result before committing.
+    #
+    # The post-condition that matters is the volume identity. After any of
+    # these joints the two boards must between them fill the overlap region
+    # exactly once, so:
+    #
+    #   volume(a) + volume(b) == before(a) + before(b) - volume(overlap)
+    #
+    # That single identity catches material added instead of removed, cuts
+    # placed on the wrong board, cuts that missed the overlap, gaps, and
+    # the two halves interpenetrating -- every failure mode the old
+    # implementations shipped with.
+    #
+    # `enters` lists the roles whose end may define the joint, in order of
+    # preference: a tenon has to be the end of the tenon board, but fingers
+    # can follow either.
+    def build_joint(params, name, id_keys, extra_keys, enters)
+      model = Sketchup.active_model
+      raise "No active model" unless model
+      reject_unknown_params!(params, id_keys + extra_keys + %w[verbose all_instances make_unique], name)
+
+      role_a, role_b = id_keys.map { |k| k.sub(/_id\z/, "") }
+      a, b, shared, before_a, before_b = joint_boards(model, params, name, id_keys)
 
       overlap = joint_overlap_cm(a, b)
       ends = {}
@@ -3425,6 +3436,281 @@ module SU_MCP
         end
         cuts
       end
+    end
+
+    # create_dowel_joint({ "board1_id": 12, "board2_id": 13, "count": 3,
+    #                      "diameter": 0.8, "depth_into_second": 3,
+    #                      "through_first": true })
+    #
+    # A dowelled butt joint: the boards touch face to face rather than
+    # overlap, so nothing is cut from the joint itself. Matching holes are
+    # bored into both from the face they share, and one shared Dowel
+    # definition is placed in each pair of holes.
+    #
+    # By hand that is a circle per hole pushed the right way, which is easy to
+    # get backwards and puts the dowels outside the frame. Here every hole is
+    # checked to remove exactly its own volume, and every dowel to sit exactly
+    # where its holes are, before anything is committed.
+    def create_dowel_joint(params)
+      name = "create_dowel_joint"
+      model = Sketchup.active_model
+      raise "No active model" unless model
+      reject_unknown_params!(params, %w[board1_id board2_id count diameter depth_into_second
+                                        depth_into_first through_first across
+                                        verbose all_instances make_unique], name)
+
+      count = params["count"]
+      unless count.is_a?(Numeric) && count == count.to_i && count >= 1
+        raise "count must be a whole number of dowels, at least 1, got #{count.inspect}"
+      end
+      count = count.to_i
+      diameter = dowel_length_param(params, "diameter", true)
+      depth2 = dowel_length_param(params, "depth_into_second", true)
+      depth1 = dowel_length_param(params, "depth_into_first", false)
+      through = params["through_first"] == true
+      if through && depth1
+        raise "depth_into_first and through_first both say how deep board1 is " \
+              "bored: through_first bores right through it, so leave depth_into_first out."
+      end
+
+      a, b, shared, before_a, before_b = joint_boards(model, params, name, %w[board1_id board2_id])
+      contact = joint_contact_cm(a, b)
+      axis = contact[:axis]
+      plane = contact[:plane]
+      box_a = world_bounds_cm(a)
+      box_b = world_bounds_cm(b)
+      thick_a = box_a[:max][axis] - box_a[:min][axis]
+      thick_b = box_b[:max][axis] - box_b[:min][axis]
+      # +1 when board2 lies on the high side of the shared face.
+      toward_b = (box_b[:max][axis] - plane).abs < 1e-3 ? -1 : 1
+
+      if through
+        depth1 = thick_a
+      else
+        depth1 ||= [depth2, thick_a * 2.0 / 3.0].min
+        if depth1 >= thick_a - 1e-6
+          raise "depth_into_first of #{depth1.round(3)} cm would break out of board1, " \
+                "which is #{thick_a.round(3)} cm thick along #{AXIS_NAMES[axis]}. " \
+                "Bore less deep, or pass through_first: true for through-dowels."
+        end
+      end
+      if depth2 >= thick_b - 1e-6
+        raise "depth_into_second of #{depth2.round(3)} cm would break out of board2, " \
+              "which is #{thick_b.round(3)} cm long along #{AXIS_NAMES[axis]}."
+      end
+
+      others = (0..2).to_a - [axis]
+      across = if params["across"]
+                 idx = AXIS_NAMES.index(params["across"].to_s.downcase)
+                 raise "across must be one of x, y, z" unless idx
+                 if idx == axis
+                   raise "across cannot be #{AXIS_NAMES[axis]}: that is the axis " \
+                         "the dowels run along."
+                 end
+                 idx
+               else
+                 others.max_by { |i| contact[:max][i] - contact[:min][i] }
+               end
+      side = (others - [across])[0]
+      span = contact[:max][across] - contact[:min][across]
+      width = contact[:max][side] - contact[:min][side]
+      pitch = span / count
+      if diameter >= width
+        raise "a #{diameter} cm dowel does not fit in the #{width.round(3)} cm the " \
+              "boards share across #{AXIS_NAMES[side]}."
+      end
+      if diameter >= pitch
+        raise "#{count} dowels of #{diameter} cm do not fit side by side in the " \
+              "#{span.round(3)} cm the boards share across #{AXIS_NAMES[across]}. " \
+              "Use fewer or thinner dowels."
+      end
+
+      radius = diameter / 2.0
+      angles = (0...ROUND_SEGMENTS).map { |k| 2 * Math::PI * k / ROUND_SEGMENTS }
+      area = 0.5 * ROUND_SEGMENTS * radius * radius * Math.sin(2 * Math::PI / ROUND_SEGMENTS)
+      centre_side = (contact[:min][side] + contact[:max][side]) / 2.0
+      centres = (0...count).map { |i| contact[:min][across] + (i + 0.5) * pitch }
+      holes = centres.map do |c|
+        joint_profile(axis, across, side, plane,
+                      angles.map { |t| [c + radius * Math.cos(t), centre_side + radius * Math.sin(t)] })
+      end
+
+      length = depth1 + depth2
+      low = toward_b > 0 ? plane - depth1 : plane - depth2
+      dowel_boxes = centres.map do |c|
+        lo = [0.0, 0.0, 0.0]
+        hi = [0.0, 0.0, 0.0]
+        lo[axis], hi[axis] = low, low + length
+        lo[across], hi[across] = c - radius, c + radius
+        lo[side], hi[side] = centre_side - radius, centre_side + radius
+        { :min => lo, :max => hi }
+      end
+
+      own = nil
+      committed = false
+      begin
+        own = begin_operation(model, "MCP #{name}")
+        [a, b].each { |board| shared[board.entityID] = apply_shared_edit_plan(board, shared[board.entityID]) }
+        holes.each do |hole|
+          apply_joint_cut(a, hole, depth1)
+          apply_joint_cut(b, hole, depth2)
+        end
+
+        definition = dowel_definition(model, diameter, length)
+        container = a.parent.respond_to?(:entities) ? a.parent.entities : model.active_entities
+        dowels = dowel_boxes.map do |box|
+          origin = box[:min].dup
+          origin[across] += radius
+          origin[side] += radius
+          add_dowel(container, definition, origin, axis, across, side)
+        end
+
+        after_a = solid_stats(a)
+        after_b = solid_stats(b)
+        unless after_a[:manifold] && after_b[:manifold] &&
+               after_a[:volume_cm3] && after_b[:volume_cm3]
+          raise "Boring the holes left a board non-manifold, so they did not lie " \
+                "cleanly on the face the boards share. The model was left unchanged."
+        end
+
+        # Each board loses exactly its holes, and each dowel sits exactly in
+        # its pair. Together these are the volume identity -- dowels plus
+        # bored boards come to the boards before -- with positions as well,
+        # which volume alone does not see.
+        [[a, "board1", before_a, after_a, depth1], [b, "board2", before_b, after_b, depth2]].each do |board, role, before, after, depth|
+          expected = count * area * depth
+          removed = before[:volume_cm3] - after[:volume_cm3]
+          next if (removed - expected).abs <= [expected * 0.001, 0.01].max
+          raise "#{role} ##{board.entityID} lost #{removed.round(3)} cm3 where " \
+                "#{count} holes of #{diameter} cm, #{depth.round(3)} cm deep, are " \
+                "#{expected.round(3)} cm3. The holes went the wrong way or missed the " \
+                "board. The model was left unchanged."
+        end
+        dowels.zip(dowel_boxes).each do |dowel, box|
+          at = world_bounds_cm(dowel)
+          next if (0..2).all? { |i| (at[:min][i] - box[:min][i]).abs < 1e-3 && (at[:max][i] - box[:max][i]).abs < 1e-3 }
+          raise "A dowel came out at #{at[:min].map { |v| v.round(3) }}-" \
+                "#{at[:max].map { |v| v.round(3) }} rather than in its holes at " \
+                "#{box[:min].map { |v| v.round(3) }}-#{box[:max].map { |v| v.round(3) }}. " \
+                "The model was left unchanged."
+        end
+
+        model.commit_operation if own
+        committed = true
+
+        dowel_cm3 = (area * length).round(3)
+        {
+          success: true,
+          result: {
+            joint: name,
+            axis: AXIS_NAMES[axis],
+            across: AXIS_NAMES[across],
+            count: count,
+            diameter_cm: diameter,
+            through_first: through,
+            depth_into_first_cm: depth1.round(3),
+            depth_into_second_cm: depth2.round(3),
+            dowels: { definition: definition.name, length_cm: length.round(3),
+                      volume_cm3: dowel_cm3, ids: dowels.map(&:entityID) },
+            boards: [[a, "board1", before_a, after_a], [b, "board2", before_b, after_b]].map { |board, role, before, after|
+              summary = { id: board.entityID, role: role,
+                          removed_cm3: (before[:volume_cm3] - after[:volume_cm3]).round(3),
+                          manifold: after[:manifold], volume_cm3: after[:volume_cm3] }
+                        .merge(shared_edit_result(board, shared[board.entityID]))
+              params["verbose"] == true ? summary.merge(before: before, after: after) : summary
+            }
+          }
+        }
+      ensure
+        fail_operation(model, own, name) unless committed
+      end
+    end
+
+    def dowel_length_param(params, key, required)
+      value = params[key]
+      if value.nil?
+        raise "#{key} is required, in cm" if required
+        return nil
+      end
+      unless value.is_a?(Numeric) && value.to_f.finite? && value > 0
+        raise "#{key} must be a length in cm greater than 0, got #{value.inspect}"
+      end
+      value.to_f
+    end
+
+    # Where two butted boards touch: the axis square to the face they share,
+    # where that face is, and its extent. They must share a face and no
+    # volume, so a gap, an overlap and a touch along an edge are refused.
+    def joint_contact_cm(a, b)
+      ba = world_bounds_cm(a)
+      bb = world_bounds_cm(b)
+      min = (0..2).map { |i| [ba[:min][i], bb[:min][i]].max }
+      max = (0..2).map { |i| [ba[:max][i], bb[:max][i]].min }
+      gaps = (0..2).map { |i| max[i] - min[i] }
+      described = "Board bounds (cm): #{ba[:min].map { |v| v.round(2) }}-" \
+                  "#{ba[:max].map { |v| v.round(2) }} and " \
+                  "#{bb[:min].map { |v| v.round(2) }}-#{bb[:max].map { |v| v.round(2) }}."
+
+      if gaps.any? { |g| g < -1e-3 }
+        raise "The two boards do not touch. A dowel joint butts the end of one " \
+              "against a face of the other: move them together. #{described}"
+      end
+      touching = (0..2).select { |i| gaps[i].abs <= 1e-3 }
+      if touching.empty?
+        raise "The two boards overlap. A dowel joint butts them face to face with " \
+              "nothing cut away, so move one back until they only touch. #{described}"
+      end
+      if touching.length > 1
+        raise "The two boards meet only along an edge, with no face between them " \
+              "to bore into. #{described}"
+      end
+
+      axis = touching[0]
+      { :axis => axis, :plane => (min[axis] + max[axis]) / 2.0, :min => min, :max => max }
+    end
+
+    # One definition per size, so cut_list counts the dowels together and a
+    # later joint with the same dowels reuses it. Drawn standing on its own
+    # origin, centred on it, as the same polygon the holes are bored with.
+    def dowel_definition(model, diameter_cm, length_cm)
+      label = "Dowel #{cut_list_number((diameter_cm * 10).round(1))}x" \
+              "#{cut_list_number((length_cm * 10).round(1))}mm"
+      definition = model.definitions[label]
+      if definition && definition.entities.length > 0
+        bb = definition.bounds
+        size = [bb.width, bb.height, bb.depth].map { |v| v.to_f * 2.54 }
+        return definition if size.zip([diameter_cm, diameter_cm, length_cm]).all? { |s, w| (s - w).abs < 1e-3 }
+        raise "A definition named '#{label}' already exists and is not a " \
+              "#{diameter_cm} cm by #{length_cm.round(3)} cm dowel. Rename it first."
+      end
+      definition ||= model.definitions.add(label)
+
+      r = diameter_cm / 2.0 / 2.54
+      points = (0...ROUND_SEGMENTS).map do |k|
+        t = 2 * Math::PI * k / ROUND_SEGMENTS
+        [r * Math.cos(t), r * Math.sin(t), 0.0]
+      end
+      extrude_up(definition.entities.add_face(points), length_cm / 2.54)
+      soften_facets(definition.entities)
+      definition
+    end
+
+    # Stands a dowel on `origin_cm` along `axis`, its local x and y on
+    # `across` and `side`. When those two make a left-handed set with `axis`,
+    # y is flipped; the polygon is symmetric about x, so its corners still
+    # land on the holes'.
+    def add_dowel(entities, definition, origin_cm, axis, across, side)
+      unit = lambda do |i, sign|
+        v = [0, 0, 0]
+        v[i] = sign
+        Geom::Vector3d.new(*v)
+      end
+      right_handed = (side - across) % 3 == 1
+      origin = Geom::Point3d.new(*origin_cm.map { |v| v / 2.54 })
+      entities.add_instance(definition,
+                            Geom::Transformation.axes(origin, unit.call(across, 1),
+                                                      unit.call(side, right_handed ? 1 : -1),
+                                                      unit.call(axis, 1)))
     end
 
     # ──────────────────────────────────────────────────────────────────

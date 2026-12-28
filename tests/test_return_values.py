@@ -74,6 +74,8 @@ def main():
         (server.create_finger_joint, {"board1_id": 1, "board2_id": 2}),
         (server.create_mortise_tenon, {"mortise_id": 1, "tenon_id": 2}),
         (server.create_dovetail, {"tail_id": 1, "pin_id": 2}),
+        (server.create_dowel_joint, {"board1_id": 1, "board2_id": 2, "count": 3,
+                                     "diameter": 0.8, "depth_into_second": 3}),
         (server.check_model, {}),
     ]:
         sent = []

@@ -53,6 +53,9 @@ jobs:
       - name: Joinery tests
         run: ruby tests/test_joinery.rb
 
+      - name: Dowel joint tests
+        run: ruby tests/test_dowels.rb
+
       - name: Shared definition tests
         run: ruby tests/test_shared_definitions.rb
 
