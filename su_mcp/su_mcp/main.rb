@@ -40,7 +40,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 14
+    PROTOCOL = 15
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -533,6 +533,8 @@ module SU_MCP
           array_copy(args)
         when "place_instance"
           place_instance(args)
+        when "add_reference_image"
+          add_reference_image(args)
         when "check_model"
           check_model(args)
         when "eval_ruby"
@@ -1494,6 +1496,91 @@ module SU_MCP
             instance.erase! if instance && instance.valid?
           else
             fail_operation(model, own, "place_instance")
+          end
+        end
+      end
+    end
+
+    REFERENCE_LAYER = "Reference images"
+    REFERENCE_FORMATS = %w[.png .jpg .jpeg .bmp .tif .tiff .tga]
+
+    # A photo standing square-on to one of snapshot's views, to trace over or
+    # check a recreation against. It goes in a locked group on its own layer so
+    # it can't be dragged by accident and the layer hides every photo at once.
+    def add_reference_image(params)
+      model = Sketchup.active_model
+      raise "No active model" unless model
+
+      reject_unknown_params!(params, %w[path view width position name], "add_reference_image")
+
+      raw = params["path"]
+      unless raw.is_a?(String) && !raw.strip.empty?
+        raise "path must be the image file to place, got #{raw.inspect}"
+      end
+      path = File.expand_path(raw)
+      raise "No image file at #{path}" unless File.file?(path)
+      unless REFERENCE_FORMATS.include?(File.extname(path).downcase)
+        raise "path must be a #{REFERENCE_FORMATS.join(', ')} image, got #{File.basename(path)}"
+      end
+
+      view_name = (params["view"] || "front").to_s.downcase
+      if view_name == "iso" || !STANDARD_VIEWS.key?(view_name)
+        raise "view must be one of #{(STANDARD_VIEWS.keys - ['iso']).join(', ')} -- the " \
+              "snapshot view that sees the image square-on, got #{params['view'].inspect}"
+      end
+      width = params["width"]
+      unless width.is_a?(Numeric) && width.to_f.finite? && width > 0
+        raise "width must be the image's width in cm, greater than 0, got #{width.inspect}"
+      end
+      pos = params["position"] || [0, 0, 0]
+      unless pos.is_a?(Array) && pos.length == 3 && pos.all? { |v| v.is_a?(Numeric) && v.to_f.finite? }
+        raise "position must be [x, y, z] in cm, got #{pos.inspect}"
+      end
+      name = params["name"]
+      unless name.nil? || name.is_a?(String)
+        raise "name must be a string, got #{name.inspect}"
+      end
+
+      # The image is laid in the group's XY plane, facing +Z. The group's axes
+      # turn that to face the view's camera, right and up as that view shows
+      # them -- the same frame framing_camera builds -- so it never reads
+      # mirrored.
+      direction, up = STANDARD_VIEWS[view_name]
+      normal = Geom::Vector3d.new(*direction)
+      up = Geom::Vector3d.new(*up)
+      right = up.cross(normal)
+      origin = Geom::Point3d.new(pos[0].to_f / 2.54, pos[1].to_f / 2.54, pos[2].to_f / 2.54)
+
+      own = nil
+      committed = false
+      group = nil
+      begin
+        own = begin_operation(model, "MCP add_reference_image")
+        layer = model.layers.add(REFERENCE_LAYER)
+        # Top level, not active_entities: inside a part open for editing it
+        # would join that part's definition, and position would be local.
+        group = model.entities.add_group
+        image = group.entities.add_image(path, Geom::Point3d.new(0, 0, 0), width.to_f / 2.54)
+        raise "SketchUp could not load #{path} as an image" unless image && image.valid?
+        group.transformation = Geom::Transformation.axes(origin, right, up, normal)
+        group.name = name || "Reference: #{File.basename(path)}"
+        group.layer = layer
+        group.locked = true
+        model.commit_operation if own
+        committed = true
+        data = measure_data(group)
+        data.merge!(image_id: image.entityID, path: path, view: view_name,
+                    width_cm: (image.width.to_f * 2.54).round(3),
+                    height_cm: (image.height.to_f * 2.54).round(3),
+                    pixels: [image.pixelwidth, image.pixelheight],
+                    layer: layer.name, layer_visible: layer.visible?)
+        { id: group.entityID, success: true, result: data }
+      ensure
+        unless committed
+          if own == false
+            group.erase! if group && group.valid?
+          else
+            fail_operation(model, own, "add_reference_image")
           end
         end
       end

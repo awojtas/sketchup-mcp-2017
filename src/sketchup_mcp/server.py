@@ -28,7 +28,7 @@ logger = logging.getLogger("SketchupMCPServer")
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 14
+PROTOCOL = 15
 
 # Stamped from the release tag at install time, so it can't drift from it.
 try:
@@ -924,6 +924,50 @@ def place_instance(ctx: Context, definition: str, position: List[float],
 
 
 @mcp.tool()
+def add_reference_image(ctx: Context, path: str, width: float,
+                        view: str = "front",
+                        position: Optional[List[float]] = None,
+                        name: Optional[str] = None) -> str:
+    """Place a photo in the model, square-on to a view, to trace over.
+
+    For recreating something from photos: put a front elevation behind the
+    model and snapshot(view="front") shows the two in register. Works best
+    with a photo taken close to square-on; a perspective photo won't line up
+    with an orthographic view, so compare those with snapshot's compare_with.
+
+    The photo goes in a locked group at the top level of the model, on the
+    "Reference images" layer. Hide that layer to take it out of renders. It is
+    not a part, so cut_list and check_model leave it out, but a snapshot
+    framed on the whole model frames it too; zoom on the model's ids instead.
+
+    Args:
+        path:     absolute path to the image file, on the machine running
+                  SketchUp: png, jpg, jpeg, bmp, tif or tga.
+        width:    the image's width in CENTIMETRES. Height follows from its
+                  aspect ratio. Scale it so a known length in the photo
+                  measures true -- the overall width of the piece, say.
+        view:     "front", "back", "left", "right", "top" or "bottom" -- the
+                  snapshot view that sees it square-on and the right way
+                  round.
+        position: [x, y, z] in CENTIMETRES of the image's bottom-left corner,
+                  as that view shows it. Put it behind the model from that
+                  view -- for front, at a y past the model's back -- so the
+                  model draws over it. Exactly on a face's plane the two
+                  flicker against each other.
+        name:     name for the group. Defaults to "Reference: <file name>".
+
+    Returns the group's id and bounds, the image's size in cm and pixels, and
+    whether its layer is visible.
+    """
+    args: Dict[str, Any] = {"path": path, "width": width, "view": view}
+    if position is not None:
+        args["position"] = position
+    if name is not None:
+        args["name"] = name
+    return _call(ctx, "add_reference_image", args)
+
+
+@mcp.tool()
 def create_components(ctx: Context, items: List[Dict[str, Any]]) -> str:
     """Create several primitives in one call and one undo step.
 
@@ -1184,7 +1228,8 @@ def snapshot(ctx: Context, width: int = 1600, height: int = 1000,
              zoom: Optional[Union[str, List[int]]] = None,
              camera: Optional[Dict[str, Any]] = None,
              antialias: bool = True, path: Optional[str] = None,
-             compression: float = 0.9, as_image: bool = True):
+             compression: float = 0.9, as_image: bool = True,
+             compare_with: Optional[str] = None):
     """Render the active view and return the image.
 
     Look at the result. Geometry that is wrong -- mirrored, inside out, built
@@ -1211,7 +1256,28 @@ def snapshot(ctx: Context, width: int = 1600, height: int = 1000,
         compression: PNG compression 0..1.
         as_image: Return the render itself, plus JSON metadata. Set false for
                   just the path -- useful when writing a file for a human.
+        compare_with: absolute path to a reference photo (png, jpg, gif or
+                  webp, under 3.75 MB) to return beside the render: render
+                  first, then the photo. Match width and height to the
+                  photo's aspect so the two frame alike.
     """
+    if compare_with is not None:
+        # Checked before rendering, so a wrong path costs no render.
+        photo = os.path.abspath(os.path.expanduser(compare_with))
+        problem = None
+        if not os.path.isfile(photo):
+            problem = f"no file at {photo}"
+        elif os.path.splitext(photo)[1].lower() not in COMPARE_FORMATS:
+            problem = f"it must be a {', '.join(COMPARE_FORMATS)} image"
+        elif os.path.getsize(photo) > MAX_COMPARE_BYTES:
+            problem = ("it is over 3.75 MB, too large to attach as an image; "
+                       "save a smaller copy")
+        elif not as_image:
+            problem = "it returns images, so it can't be used with as_image false"
+        if problem:
+            return json.dumps({"success": False,
+                               "error": f"compare_with: {problem}"})
+
     args: Dict[str, Any] = {
         "width": width, "height": height,
         "antialias": antialias, "compression": compression,
@@ -1236,10 +1302,18 @@ def snapshot(ctx: Context, width: int = 1600, height: int = 1000,
     try:
         rendered = json.loads(result).get("result", {}).get("path")
         if rendered and os.path.isfile(rendered):
+            if compare_with is not None:
+                return [Image(path=rendered), Image(path=photo), result]
             return [Image(path=rendered), result]
     except (ValueError, TypeError, OSError) as e:
         logger.warning(f"snapshot: returning path only, could not attach image: {e}")
     return result
+
+
+# The image types an MCP client can show, and the largest file whose base64
+# stays under 5 MB, the most Claude's API takes for one image.
+COMPARE_FORMATS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+MAX_COMPARE_BYTES = 3_750_000
 
 
 @mcp.tool()
