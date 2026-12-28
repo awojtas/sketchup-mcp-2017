@@ -13,7 +13,9 @@ response.
 """
 
 import json
+import os
 import sys
+import tempfile
 from types import SimpleNamespace
 
 from sketchup_mcp import server
@@ -63,6 +65,7 @@ def main():
         (server.create_component, {}),
         (server.transform_component, {"id": 7, "translate": [5, 0, 0]}),
         (server.place_instance, {"definition": "Leg", "position": [5, 0, 0]}),
+        (server.add_reference_image, {"path": "C:/photos/front.jpg", "width": 200}),
         (server.set_material, {"id": 7, "material": "red"}),
         (server.delete_component, {"id": 7}),
     ]:
@@ -114,6 +117,49 @@ def main():
     out = json.loads(server.export_scene(SimpleNamespace(request_id=1), format="skp"))
     check("a failure is success false with the reason",
           out.get("success") is False and "never been saved" in out.get("error", ""), repr(out))
+
+    print("\nsnapshot compare_with returns the render, then the photo")
+    with tempfile.TemporaryDirectory() as tmp:
+        render = os.path.join(tmp, "render.png")
+        photo = os.path.join(tmp, "photo.jpg")
+        for f in (render, photo):
+            with open(f, "wb") as out:
+                out.write(b"x")
+        sent = []
+        conn = FakeConnection({"path": render, "width": 800, "height": 600})
+        send = conn.send_command
+        conn.send_command = lambda **kw: sent.append(kw) or send(**kw)
+        server.get_sketchup_connection = lambda: conn
+
+        out = server.snapshot(SimpleNamespace(request_id=1), compare_with=photo)
+        check("two images and the metadata",
+              isinstance(out, list) and len(out) == 3 and
+              [str(i.path) for i in out[:2]] == [render, photo] and json.loads(out[2])["success"],
+              repr(out))
+        check("compare_with stays in the client", "compare_with" not in sent[-1]["params"]["arguments"],
+              repr(sent[-1]))
+
+        out = server.snapshot(SimpleNamespace(request_id=1))
+        check("without it, just the render", len(out) == 2 and str(out[0].path) == render, repr(out))
+
+        sent.clear()
+        big = os.path.join(tmp, "big.jpg")
+        with open(big, "wb") as f:
+            f.truncate(server.MAX_COMPARE_BYTES + 1)
+        for label, args, expected in [
+            ("a missing photo", {"compare_with": os.path.join(tmp, "nope.jpg")}, "no file at"),
+            ("a photo too large to attach", {"compare_with": big}, "over 3.75 MB"),
+            ("as_image false", {"compare_with": photo, "as_image": False}, "as_image false"),
+        ]:
+            out = json.loads(server.snapshot(SimpleNamespace(request_id=1), **args))
+            check(f"refused before rendering: {label}",
+                  out["success"] is False and expected in out["error"] and not sent, repr(out))
+        bmp = os.path.join(tmp, "photo.bmp")
+        with open(bmp, "wb") as f:
+            f.write(b"x")
+        out = json.loads(server.snapshot(SimpleNamespace(request_id=1), compare_with=bmp))
+        check("refused before rendering: a bmp",
+              out["success"] is False and ".png, .jpg" in out["error"] and not sent, repr(out))
 
     print()
     if failures:

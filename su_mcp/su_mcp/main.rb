@@ -40,7 +40,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 13
+    PROTOCOL = 17
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -515,6 +515,8 @@ module SU_MCP
           cut_groove(args)
         when "cut_rebate"
           cut_rebate(args)
+        when "cut_hole"
+          cut_hole(args)
         when "chamfer_edges"
           chamfer_edges(args)
         when "fillet_edges"
@@ -535,6 +537,8 @@ module SU_MCP
           array_copy(args)
         when "place_instance"
           place_instance(args)
+        when "add_reference_image"
+          add_reference_image(args)
         when "check_model"
           check_model(args)
         when "eval_ruby"
@@ -1501,6 +1505,91 @@ module SU_MCP
       end
     end
 
+    REFERENCE_LAYER = "Reference images"
+    REFERENCE_FORMATS = %w[.png .jpg .jpeg .bmp .tif .tiff .tga]
+
+    # A photo standing square-on to one of snapshot's views, to trace over or
+    # check a recreation against. It goes in a locked group on its own layer so
+    # it can't be dragged by accident and the layer hides every photo at once.
+    def add_reference_image(params)
+      model = Sketchup.active_model
+      raise "No active model" unless model
+
+      reject_unknown_params!(params, %w[path view width position name], "add_reference_image")
+
+      raw = params["path"]
+      unless raw.is_a?(String) && !raw.strip.empty?
+        raise "path must be the image file to place, got #{raw.inspect}"
+      end
+      path = File.expand_path(raw)
+      raise "No image file at #{path}" unless File.file?(path)
+      unless REFERENCE_FORMATS.include?(File.extname(path).downcase)
+        raise "path must be a #{REFERENCE_FORMATS.join(', ')} image, got #{File.basename(path)}"
+      end
+
+      view_name = (params["view"] || "front").to_s.downcase
+      if view_name == "iso" || !STANDARD_VIEWS.key?(view_name)
+        raise "view must be one of #{(STANDARD_VIEWS.keys - ['iso']).join(', ')} -- the " \
+              "snapshot view that sees the image square-on, got #{params['view'].inspect}"
+      end
+      width = params["width"]
+      unless width.is_a?(Numeric) && width.to_f.finite? && width > 0
+        raise "width must be the image's width in cm, greater than 0, got #{width.inspect}"
+      end
+      pos = params["position"] || [0, 0, 0]
+      unless pos.is_a?(Array) && pos.length == 3 && pos.all? { |v| v.is_a?(Numeric) && v.to_f.finite? }
+        raise "position must be [x, y, z] in cm, got #{pos.inspect}"
+      end
+      name = params["name"]
+      unless name.nil? || name.is_a?(String)
+        raise "name must be a string, got #{name.inspect}"
+      end
+
+      # The image is laid in the group's XY plane, facing +Z. The group's axes
+      # turn that to face the view's camera, right and up as that view shows
+      # them -- the same frame framing_camera builds -- so it never reads
+      # mirrored.
+      direction, up = STANDARD_VIEWS[view_name]
+      normal = Geom::Vector3d.new(*direction)
+      up = Geom::Vector3d.new(*up)
+      right = up.cross(normal)
+      origin = Geom::Point3d.new(pos[0].to_f / 2.54, pos[1].to_f / 2.54, pos[2].to_f / 2.54)
+
+      own = nil
+      committed = false
+      group = nil
+      begin
+        own = begin_operation(model, "MCP add_reference_image")
+        layer = model.layers.add(REFERENCE_LAYER)
+        # Top level, not active_entities: inside a part open for editing it
+        # would join that part's definition, and position would be local.
+        group = model.entities.add_group
+        image = group.entities.add_image(path, Geom::Point3d.new(0, 0, 0), width.to_f / 2.54)
+        raise "SketchUp could not load #{path} as an image" unless image && image.valid?
+        group.transformation = Geom::Transformation.axes(origin, right, up, normal)
+        group.name = name || "Reference: #{File.basename(path)}"
+        group.layer = layer
+        group.locked = true
+        model.commit_operation if own
+        committed = true
+        data = measure_data(group)
+        data.merge!(image_id: image.entityID, path: path, view: view_name,
+                    width_cm: (image.width.to_f * 2.54).round(3),
+                    height_cm: (image.height.to_f * 2.54).round(3),
+                    pixels: [image.pixelwidth, image.pixelheight],
+                    layer: layer.name, layer_visible: layer.visible?)
+        { id: group.entityID, success: true, result: data }
+      ensure
+        unless committed
+          if own == false
+            group.erase! if group && group.valid?
+          else
+            fail_operation(model, own, "add_reference_image")
+          end
+        end
+      end
+    end
+
     # Create several primitives in one call and one undo step.
     #
     # A model is rarely one box. Building a run of parts a call at a time
@@ -1574,11 +1663,11 @@ module SU_MCP
       end
     end
 
-    COMPONENT_TYPES = %w[cube cylinder sphere cone]
-    COMPONENT_PARAMS = %w[type position dimensions units name component]
+    COMPONENT_TYPES = %w[cube cylinder sphere cone frustum]
+    COMPONENT_PARAMS = %w[type position dimensions units name component top_diameter]
 
     # Round parts are inscribed polygons of this many sides, so they come out
-    # a little under true volume: about 1.1% for a cylinder or cone.
+    # a little under true volume: about 1.1% for a cylinder, cone or frustum.
     ROUND_SEGMENTS = 24
 
     # One undo step: add_group, add_face and pushpull each land in the undo
@@ -1650,7 +1739,17 @@ module SU_MCP
         raise ArgumentError, "component needs a name: it becomes the name of the shared definition"
       end
 
-      round = { "cylinder" => 2, "cone" => 2, "sphere" => 3 }[type]
+      top = spec["top_diameter"]
+      if type == "frustum"
+        unless top.is_a?(Numeric) && top.to_f.finite? && top > 0
+          raise ArgumentError, "a frustum needs top_diameter, the diameter of its top end, " \
+                               "greater than 0, got #{top.inspect}. For a point, use a cone."
+        end
+      elsif !top.nil?
+        raise ArgumentError, "top_diameter is only for a frustum, not a #{type}"
+      end
+
+      round = { "cylinder" => 2, "cone" => 2, "frustum" => 2, "sphere" => 3 }[type]
       if round && dims.first(round).map(&:to_f).uniq.length > 1
         raise ArgumentError, "a #{type}'s first #{round} dimensions are its diameter and must be " \
                              "equal, got #{dims.inspect}. Ovals aren't supported."
@@ -1703,6 +1802,37 @@ module SU_MCP
           side = entities.add_face(point, rim[(i + 1) % rim.length], apex)
           side.reverse! if side.normal.z < 0
         end
+      when "frustum"
+        # Centred on the wider end, so position stays the corner of the bounds
+        # when the top flares out past the base.
+        top_radius = params["top_diameter"].to_f * scale / 2.0
+        centre = [[radius, top_radius].max] * 2
+        base_circle = entities.add_circle(centre + [0], up, radius, ROUND_SEGMENTS)
+        top_circle = entities.add_circle(centre + [dims[2]], up, top_radius, ROUND_SEGMENTS)
+        base = entities.add_face(base_circle)
+        base.reverse! if base.normal.z > 0
+        top = entities.add_face(top_circle)
+        top.reverse! if top.normal.z < 0
+
+        # Each side joins a base vertex to the top vertex on the same bearing,
+        # matched by direction rather than trusting both circles to start alike.
+        bearing = lambda { |p| Geom::Vector3d.new(p[0] - centre[0], p[1] - centre[1], 0) }
+        rim = base_circle.map { |edge| edge.start.position }
+        crown = top_circle.map { |edge| edge.start.position }
+        crown = rim.map { |p| crown.max_by { |q| bearing.call(p) % bearing.call(q) } }
+        sides = rim.each_index.map do |i|
+          j = (i + 1) % rim.length
+          side = entities.add_face(rim[i], rim[j], crown[j], crown[i])
+          side.reverse! if side.normal % bearing.call(rim[i]) < 0
+          side
+        end
+        # Only between sides: a squat or flared frustum meets its cap at well
+        # under 45 degrees, which soften_facets would take for a facet.
+        entities.grep(Sketchup::Edge).each do |edge|
+          next unless edge.faces.length == 2 && edge.faces.all? { |f| sides.include?(f) }
+          edge.soft = true
+          edge.smooth = true
+        end
       when "sphere"
         # Triangles at the poles. These used to be quads with two corners on
         # the pole, which add_face refuses, so the sphere was left open there.
@@ -1734,7 +1864,7 @@ module SU_MCP
         end
       end
 
-      soften_facets(entities) unless params["type"] == "cube"
+      soften_facets(entities) unless %w[cube frustum].include?(params["type"])
       return active.add_instance(definition, placement) if definition
       group.name = params["name"] if params["name"]
       group.transformation = placement
@@ -1868,6 +1998,36 @@ module SU_MCP
           raise "Pass either position (absolute) or translate (relative), not both"
         end
 
+        # Checked before anything moves, so a refusal leaves the part untouched.
+        triple = lambda { |v| v.is_a?(Array) && v.length == 3 && v.all? { |n| n.is_a?(Numeric) && n.to_f.finite? } }
+        if params["rotation"] && !triple.call(params["rotation"])
+          raise "rotation must be [rx, ry, rz] in degrees, got #{params['rotation'].inspect}"
+        end
+        if params["rotation"] && params["axis"]
+          raise "Pass either rotation (about X, Y and Z) or axis with angle, not both"
+        end
+        if params["axis"]
+          axis = params["axis"]
+          unless triple.call(axis) && axis.any? { |n| n != 0 }
+            raise "axis must be a direction [dx, dy, dz], not all zero, got #{axis.inspect}"
+          end
+          unless params["angle"].is_a?(Numeric) && params["angle"].to_f.finite?
+            raise "axis needs angle, in degrees, got #{params['angle'].inspect}"
+          end
+        elsif params.key?("angle")
+          raise "angle needs axis, the direction to turn about"
+        end
+        pivot = nil
+        if params["pivot"]
+          unless triple.call(params["pivot"])
+            raise "pivot must be [x, y, z] in cm, got #{params['pivot'].inspect}"
+          end
+          unless params["rotation"] || params["axis"]
+            raise "pivot only applies to a turn: pass rotation, or axis with angle"
+          end
+          pivot = Geom::Point3d.new(*params["pivot"].map { |n| n.to_f / 2.54 })
+        end
+
         before_transform = entity.respond_to?(:transformation) ? entity.transformation : nil
         before_origin = before_transform ? before_transform.origin : nil
         # Checked after every step below, so rotation and scale are covered too.
@@ -1892,31 +2052,28 @@ module SU_MCP
           entity.transform!(Geom::Transformation.translation(target - before_origin))
         end
         
-        # Handle rotation (in degrees)
+        # Handle rotation (in degrees). Each turn is about axes through pivot
+        # when given, else through the bounds centre as it stands at that step.
         if params["rotation"]
           rot = params["rotation"]
-          log "Rotating by #{rot.inspect} degrees"
-          
-          # Convert to radians
-          x_rot = rot[0] * Math::PI / 180
-          y_rot = rot[1] * Math::PI / 180
-          z_rot = rot[2] * Math::PI / 180
-          
-          # Apply rotations
-          if rot[0] != 0
-            rotation = Geom::Transformation.rotation(entity.bounds.center, Geom::Vector3d.new(1, 0, 0), x_rot)
-            entity.transform!(rotation)
+          log "Rotating by #{rot.inspect} degrees about #{pivot ? pivot.inspect : 'the bounds centre'}"
+
+          [[0, Geom::Vector3d.new(1, 0, 0)], [1, Geom::Vector3d.new(0, 1, 0)],
+           [2, Geom::Vector3d.new(0, 0, 1)]].each do |index, vector|
+            next if rot[index] == 0
+            entity.transform!(Geom::Transformation.rotation(pivot || entity.bounds.center, vector,
+                                                            rot[index].to_f * Math::PI / 180))
           end
-          
-          if rot[1] != 0
-            rotation = Geom::Transformation.rotation(entity.bounds.center, Geom::Vector3d.new(0, 1, 0), y_rot)
-            entity.transform!(rotation)
-          end
-          
-          if rot[2] != 0
-            rotation = Geom::Transformation.rotation(entity.bounds.center, Geom::Vector3d.new(0, 0, 1), z_rot)
-            entity.transform!(rotation)
-          end
+        end
+
+        if params["axis"]
+          axis = params["axis"]
+          log "Rotating by #{params['angle']} degrees about #{axis.inspect} through " \
+              "#{pivot ? pivot.inspect : 'the bounds centre'}"
+          entity.transform!(Geom::Transformation.rotation(
+            pivot || entity.bounds.center,
+            Geom::Vector3d.new(axis[0].to_f, axis[1].to_f, axis[2].to_f),
+            params["angle"].to_f * Math::PI / 180))
         end
         
         # Handle scale
@@ -2476,6 +2633,167 @@ module SU_MCP
       axis = AXIS_NAMES.index(value.to_s.downcase.strip.sub(/\A[-+]/, ""))
       raise "#{label} must be one of x, y, z, got #{value.inspect}" unless axis
       axis
+    end
+
+    # cut_hole({ "id": 12, "centre": [30, 2, 8], "normal": [0, 0, 1],
+    #            "diameter": 0.8, "depth": 3.7 })
+    #
+    # A round hole -- dowel, peg, bolt, cable -- without working out the ring
+    # of points. The circle is checked against the face it is drawn on before
+    # anything is cut: one that runs off the face's edge, into a rounded
+    # corner or past a step, forms no closed face, so there is nothing to
+    # push. through: true bores to the far side, which must be a parallel face
+    # the whole circle lies on, or push/pull can't open it. The ring is then
+    # cut by cut_pocket, so it shares its push/pull path, rollback and
+    # handling of shared components.
+    #
+    # Everything here is world inches, as hole_faces gives the faces.
+    def cut_hole(params)
+      tool = "cut_hole"
+      reject_unknown_params!(params, %w[id centre normal diameter depth through segments
+                                        all_instances make_unique], tool)
+      model = Sketchup.active_model
+      raise "No active model" unless model
+      target = resolve_solid(model, params["id"], "target")
+
+      centre = params["centre"]
+      unless centre.is_a?(Array) && centre.length == 3 && centre.all? { |v| v.is_a?(Numeric) }
+        raise "#{tool}: centre must be [x, y, z] in cm, on the face to bore into, got #{centre.inspect}"
+      end
+      normal = params["normal"]
+      unless normal.is_a?(Array) && normal.length == 3 && normal.all? { |v| v.is_a?(Numeric) } &&
+             vdot(normal, normal) > 0
+        raise "#{tool}: normal must be a non-zero [x, y, z] square to the face, got #{normal.inspect}"
+      end
+      diameter = params["diameter"]
+      unless diameter.is_a?(Numeric) && diameter > 0
+        raise "#{tool}: diameter must be greater than 0 (cm), got #{diameter.inspect}"
+      end
+      segments = params["segments"].nil? ? ROUND_SEGMENTS : params["segments"]
+      unless segments.is_a?(Integer) && segments >= 6 && segments <= 96
+        raise "#{tool}: segments must be a whole number from 6 to 96, got #{segments.inspect}"
+      end
+      through = params["through"] == true
+      raise "#{tool}: pass depth or through, not both" if through && !params["depth"].nil?
+      unless through || (params["depth"].is_a?(Numeric) && params["depth"] > 0)
+        raise "#{tool}: depth must be greater than 0 (cm), or pass through: true"
+      end
+
+      c = centre.map { |v| v / 2.54 }
+      n = normal.map { |v| v / Math.sqrt(vdot(normal, normal)) }
+      r = diameter / 2.0 / 2.54
+      faces = hole_faces(target)
+
+      on_plane = lambda { |f| (0..2).map { |k| c[k] - f[:normal][k] * (vdot(f[:normal], c) - f[:d]) } }
+      host = faces.find do |f|
+        vdot(f[:normal], n).abs > 1 - 1e-6 && (vdot(f[:normal], c) - f[:d]).abs < SOLID_TOLERANCE &&
+          f[:contains].call(on_plane.call(f))
+      end
+      unless host
+        raise "#{tool}: centre #{centre.inspect} cm is not on a face of ##{target.entityID} " \
+              "square to #{normal.inspect}. Give a point on the face to bore into, as " \
+              "measure's bounds give it."
+      end
+      c = on_plane.call(host)
+      refuse_hole_overhang(tool, host, c, r, diameter, "runs")
+
+      inward = host[:normal].map { |v| -v }
+      far = hole_far_side(faces, host, c, inward)
+      if through
+        unless far && vdot(far[:face][:normal], n).abs > 1 - 1e-6
+          raise "#{tool}: through needs a far side parallel to the face, and " \
+                "##{target.entityID} has none behind #{centre.inspect} cm. Give a depth instead."
+        end
+        exit_point = (0..2).map { |k| c[k] + inward[k] * far[:distance] }
+        refuse_hole_overhang(tool, far[:face], exit_point, r, diameter, "would come out")
+        depth = far[:distance] * 2.54
+      else
+        depth = params["depth"].to_f
+        if far && depth / 2.54 >= far[:distance] - SOLID_TOLERANCE
+          raise "#{tool}: depth #{depth} cm reaches the far side, " \
+                "#{(far[:distance] * 2.54).round(3)} cm in from the face. Pass " \
+                "through: true for a hole right through, or a shallower depth."
+        end
+      end
+
+      u = vcross(host[:normal], host[:normal][2].abs < 0.9 ? [0.0, 0.0, 1.0] : [1.0, 0.0, 0.0])
+      u = u.map { |v| v / Math.sqrt(vdot(u, u)) }
+      v = vcross(host[:normal], u)
+      points = (0...segments).map do |i|
+        a = 2 * Math::PI * i / segments
+        (0..2).map { |k| (c[k] + r * (Math.cos(a) * u[k] + Math.sin(a) * v[k])) * 2.54 }
+      end
+
+      pocket = { "id" => params["id"], "points" => points, "depth" => depth }
+      %w[all_instances make_unique].each { |k| pocket[k] = params[k] if params.key?(k) }
+      response = cut_pocket(pocket, tool)
+      response[:result].merge!(centre_cm: c.map { |x| (x * 2.54).round(3) },
+                               diameter_cm: diameter, through: through)
+      response
+    end
+
+    # The faces of a part as cut_hole reads them, in world inches: outward
+    # normal, plane offset and edges, and whether a point lies on the face --
+    # inside it or on its rim, not off its edge or in a hole through it.
+    def hole_faces(target)
+      t = target.transformation
+      inverse = t.inverse
+      on = [Sketchup::Face::PointInside, Sketchup::Face::PointOnEdge, Sketchup::Face::PointOnVertex]
+      container_entities(target).grep(Sketchup::Face).map do |f|
+        ring = f.outer_loop.vertices.map { |v| v.position.transform(t).to_a }
+        n = newell_normal(ring)
+        # A mirrored part runs the loop the other way round in world space.
+        n = n.map { |x| -x } if vdot(n, f.normal.transform(t).to_a) < 0
+        { normal: n, d: vdot(n, ring[0]),
+          edges: f.edges.map { |e| [e.start.position.transform(t).to_a, e.end.position.transform(t).to_a] },
+          contains: lambda { |p| on.include?(f.classify_point(Geom::Point3d.new(*p).transform(inverse))) } }
+      end
+    end
+
+    # The face the line from c along inward first meets, and how far in.
+    def hole_far_side(faces, host, c, inward)
+      hits = faces.map do |f|
+        next if f.equal?(host)
+        along = vdot(f[:normal], inward)
+        next if along.abs < 1e-9
+        t = (f[:d] - vdot(f[:normal], c)) / along
+        next if t <= SOLID_TOLERANCE
+        next unless f[:contains].call((0..2).map { |k| c[k] + inward[k] * t })
+        { face: f, distance: t }
+      end
+      hits.compact.min_by { |h| h[:distance] }
+    end
+
+    # Refuse a circle that doesn't lie wholly on face, saying which face and
+    # by how much it misses.
+    def refuse_hole_overhang(tool, face, c, r, diameter, verb)
+      nearest = face[:edges].map { |s, e| distance_to_segment(c, s, e) }.min
+      return if nearest - r > SOLID_TOLERANCE
+      past = r - nearest
+      miss = past > SOLID_TOLERANCE ? "#{verb} #{(past * 2.54).round(3)} cm past" : "#{verb} up to"
+      raise "#{tool}: a #{diameter} cm circle at #{c.map { |x| (x * 2.54).round(3) }.inspect} cm " \
+            "#{miss} the edge of #{hole_face_label(face)}, so it would not form a closed face to " \
+            "push. Move the centre at least #{(r * 2.54).round(3)} cm in from every edge of that " \
+            "face, or use a smaller diameter."
+    end
+
+    def hole_face_label(face)
+      n = face[:normal]
+      axis = (0..2).find { |k| n[k].abs > 1 - 1e-6 }
+      side = axis ? "#{n[axis] > 0 ? '+' : '-'}#{AXIS_NAMES[axis]}" : n.map { |x| x.round(3) }.inspect
+      pts = face[:edges].flatten(1)
+      lo = (0..2).map { |k| (pts.map { |p| p[k] }.min * 2.54).round(3) }
+      hi = (0..2).map { |k| (pts.map { |p| p[k] }.max * 2.54).round(3) }
+      "the #{side} face spanning #{lo.inspect} to #{hi.inspect} cm"
+    end
+
+    def distance_to_segment(p, s, e)
+      d = (0..2).map { |k| e[k] - s[k] }
+      w = (0..2).map { |k| p[k] - s[k] }
+      len2 = vdot(d, d)
+      t = len2 > 0 ? [[vdot(w, d) / len2, 0.0].max, 1.0].min : 0.0
+      gap = (0..2).map { |k| w[k] - d[k] * t }
+      Math.sqrt(vdot(gap, gap))
     end
 
     # Solid (boolean) operations.
@@ -5001,12 +5319,16 @@ module SU_MCP
           previous_stdout = $stdout
           begin
             $stdout = captured
-            raw_result = eval_scope.module_eval(code, "(mcp eval_ruby)", 1)
+            Build.with_server(self) do
+              raw_result = eval_scope.module_eval(code, "(mcp eval_ruby)", 1)
+            end
           ensure
             $stdout = previous_stdout
           end
         end
 
+        aborted = nil
+        script_undone = nil
         Timeout::timeout(timeout_s, Timeout::Error) do
           if wrap_undo && Sketchup.active_model
             model = Sketchup.active_model
@@ -5014,13 +5336,36 @@ module SU_MCP
             committed = false
             begin
               own = begin_operation(model, undo_name)
-              runner.call
+              # Held open as an outer operation, so SU_MCP::Build calls in the
+              # script join it: a tool starting its own would commit this one,
+              # and the script would stop being one undo step.
+              if own
+                stale, @outer_aborted = @outer_aborted, nil
+                @outer_operation = :eval_ruby
+              end
+              begin
+                runner.call
+              ensure
+                aborted = @outer_aborted
+                if own
+                  @outer_operation = false
+                  @outer_aborted = stale
+                  script_undone = aborted
+                end
+              end
+              # Only reached when the script rescued the failure and carried on.
+              if aborted
+                script_undone = nil  # this message says so itself
+                raise "#{aborted} failed and aborted the script's operation, so what " \
+                      "the script did before it was undone; what it did after " \
+                      "rescuing that error is outside the operation."
+              end
               model.commit_operation if own
               committed = true
             ensure
               # Joined, it can't tell what the code changed, so the outer
-              # operation goes.
-              fail_operation(model, own, "eval_ruby") unless committed
+              # operation goes. A Build call that failed has already ended it.
+              fail_operation(model, own, "eval_ruby") unless committed || aborted
             end
           else
             runner.call
@@ -5067,8 +5412,153 @@ module SU_MCP
         # extension's own frames.
         user_frames = (e.backtrace || []).select { |f| f.include?("(mcp eval_ruby)") }
         location = user_frames.first ? " at #{user_frames.first.sub('(mcp eval_ruby):', 'line ')}" : ""
+        # Joined, handle_tool_call says the outer operation went.
+        undone = script_undone ? " That undid everything the script had done." : ""
 
-        raise "#{e.class}: #{e.message}#{location}"
+        raise "#{e.class}: #{e.message}#{location}#{undone}"
+      end
+    end
+  end
+
+  def self.server; @server; end
+
+  # The tools' geometry code, callable from a build script loaded with
+  # eval_ruby. A script re-implementing boxes, bores and joints re-implemented
+  # their traps too -- push/pull direction among them -- and had no joinery at
+  # all. Each method wraps the tool of the same purpose, so its checks,
+  # refusals and rollback are exactly the tool's.
+  #
+  # Lengths are world centimetres, or millimetres with units: "mm". Parts are
+  # entities or entity IDs; each method returns the entities it made or cut.
+  # A failure raises with the tool's message.
+  #
+  # Inside eval_ruby the calls join its operation, so a script stays one undo
+  # step, and a failed call undoes the whole script rather than leaving it
+  # half built.
+  #
+  #   b = SU_MCP::Build
+  #   rail = b.part("Rail", [0, 0, 40], [60, 4, 8], material: "oak")
+  #   leg  = b.part("Leg", [0, 0, 0], [4, 4, 48])
+  #   b.bore(rail, [30, 2, 48], [0, 0, 1], 0.8, 3)
+  #   b.mortise_tenon(leg, rail)
+  module Build
+    UNITS = { "cm" => 1.0, "mm" => 0.1 }
+
+    class << self
+      # The server whose operation the calls join: the one running the script,
+      # or the extension's own from the Ruby Console.
+      def server
+        @server || SU_MCP.server
+      end
+
+      def with_server(server)
+        previous, @server = @server, server
+        yield
+      ensure
+        @server = previous
+      end
+
+      # A box, or a cylinder, sphere or cone with type:, whose bounding box
+      # starts at position. component: true makes it a shared definition named
+      # name, for instance to place again.
+      def part(name, position, size, type: "cube", material: nil, component: nil, units: "cm")
+        s = scale(units)
+        part = entity(call(:create_component,
+                           "type" => type, "name" => name, "component" => component,
+                           "position" => lengths(position, s), "dimensions" => lengths(size, s))[:id])
+        call(:set_material, "id" => part.entityID, "material" => material) if material
+        part
+      end
+
+      # A round hole bored into the face of part that centre lies on, normal
+      # being that face's normal. Its direction doesn't matter: the cut always
+      # goes into the solid. through: true instead of a depth bores right
+      # through.
+      def bore(part, centre, normal, diameter, depth = nil, through: nil, segments: nil, units: "cm",
+               all_instances: nil, make_unique: nil)
+        s = scale(units)
+        normal = normal.to_a if normal.is_a?(Geom::Vector3d)
+        entity(call(:cut_hole, "id" => id_of(part), "centre" => lengths(centre, s), "normal" => normal,
+                    "diameter" => length(diameter, s), "depth" => length(depth, s), "through" => through,
+                    "segments" => segments, "all_instances" => all_instances,
+                    "make_unique" => make_unique)[:result][:id])
+      end
+
+      # A flat profile on a face of part, pushed into it.
+      def pocket(part, points, depth, units: "cm", all_instances: nil, make_unique: nil)
+        s = scale(units)
+        points = points.map { |p| lengths(p, s) } if points.is_a?(Array)
+        cut(part, points, length(depth, s), all_instances, make_unique)
+      end
+
+      def mortise_tenon(mortise, tenon, width: nil, height: nil, across: nil, units: "cm",
+                        all_instances: nil, make_unique: nil)
+        s = scale(units)
+        joint(:create_mortise_tenon, "mortise_id" => id_of(mortise), "tenon_id" => id_of(tenon),
+              "width" => length(width, s), "height" => length(height, s), "across" => across,
+              "all_instances" => all_instances, "make_unique" => make_unique)
+      end
+
+      def dovetail(tail, pin, tails: nil, angle: nil, across: nil, all_instances: nil, make_unique: nil)
+        joint(:create_dovetail, "tail_id" => id_of(tail), "pin_id" => id_of(pin),
+              "tails" => tails, "angle" => angle, "across" => across,
+              "all_instances" => all_instances, "make_unique" => make_unique)
+      end
+
+      def finger_joint(board1, board2, fingers: nil, across: nil, all_instances: nil, make_unique: nil)
+        joint(:create_finger_joint, "board1_id" => id_of(board1), "board2_id" => id_of(board2),
+              "fingers" => fingers, "across" => across,
+              "all_instances" => all_instances, "make_unique" => make_unique)
+      end
+
+      # Another instance of a component definition, given as the definition
+      # or its name. rotation is degrees about x, y and z; mirror an axis.
+      def instance(definition, position, rotation: nil, mirror: nil, name: nil, units: "cm")
+        key = definition.respond_to?(:guid) ? definition.guid : definition
+        entity(call(:place_instance,
+                    "definition" => key, "position" => lengths(position, scale(units)),
+                    "rotation" => rotation, "mirror" => mirror, "name" => name)[:id])
+      end
+
+      private
+
+      def call(tool, params)
+        result = server.send(tool, params.reject { |_k, v| v.nil? })
+        raise(result[:error] || "#{tool} failed") unless result[:success]
+        result
+      end
+
+      def cut(part, points, depth, all_instances, make_unique)
+        entity(call(:cut_pocket, "id" => id_of(part), "points" => points, "depth" => depth,
+                    "all_instances" => all_instances, "make_unique" => make_unique)[:result][:id])
+      end
+
+      def joint(tool, params)
+        result = call(tool, params)
+        result[:result][:boards].map { |board| entity(board[:id]) }
+      end
+
+      def entity(id)
+        Sketchup.active_model.find_entity_by_id(id)
+      end
+
+      def id_of(part)
+        part.respond_to?(:entityID) ? part.entityID : part
+      end
+
+      def scale(units)
+        UNITS.fetch(units.to_s.downcase) do
+          raise ArgumentError, "units must be \"cm\" or \"mm\", got #{units.inspect}"
+        end
+      end
+
+      # Left as they are when not numbers, so the tool's own check reports them.
+      def length(value, s)
+        value.is_a?(Numeric) ? value * s : value
+      end
+
+      def lengths(values, s)
+        values.is_a?(Array) ? values.map { |v| length(v, s) } : values
       end
     end
   end

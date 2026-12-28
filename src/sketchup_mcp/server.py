@@ -28,7 +28,7 @@ logger = logging.getLogger("SketchupMCPServer")
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 13
+PROTOCOL = 17
 
 # Stamped from the release tag at install time, so it can't drift from it.
 try:
@@ -422,16 +422,24 @@ def create_component(
     dimensions: List[float] = None,
     units: str = "cm",
     name: Optional[str] = None,
-    component: bool = False
+    component: bool = False,
+    top_diameter: Optional[float] = None
 ) -> str:
     """Create a primitive as a Group in SketchUp, in one undo step.
 
     Args:
-        type:       "cube", "cylinder", "sphere" or "cone".
+        type:       "cube", "cylinder", "sphere", "cone" or "frustum".
         position:   [x, y, z] of the base corner/centre, in CENTIMETRES.
         dimensions: [x, y, z] extents, in CENTIMETRES, each greater than 0.
-                    A cylinder's or cone's x and y are its diameter and must
-                    be equal; a sphere's x, y and z must all be equal.
+                    A cylinder's, cone's or frustum's x and y are its (base)
+                    diameter and must be equal; a sphere's x, y and z must
+                    all be equal.
+        top_diameter: a frustum's top diameter, required for one and refused
+                    for any other type. A frustum is a round taper -- a
+                    turned leg with a smaller foot is type "frustum",
+                    dimensions [4.5, 4.5, 24], top_diameter 3 standing on its
+                    foot. A top wider than the base flares, and then the
+                    part's x and y extents are the top's.
         units:      "cm" (default) or "in" to supply SketchUp internal units.
         name:       optional name for the new group.
         component:  make the part a component instead of a group, with a
@@ -449,7 +457,7 @@ def create_component(
     requested 10cm cube came out 25.4cm with no error.
 
     Round parts are 24-sided with softened facets, so they come out a little
-    under true volume: about 1.1% for a cylinder or cone. A part that doesn't come out solid is
+    under true volume: about 1.1% for a cylinder, cone or frustum. A part that doesn't come out solid is
     refused and nothing is left behind.
 
     Returns the new group as measure reports it, plus manifold and volume_cm3.
@@ -464,6 +472,8 @@ def create_component(
         args["name"] = name
     if component:
         args["component"] = True
+    if top_diameter is not None:
+        args["top_diameter"] = top_diameter
     return _call(ctx, "create_component", args)
 
 @mcp.tool()
@@ -485,6 +495,9 @@ def transform_component(
     position: List[float] = None,
     translate: List[float] = None,
     rotation: List[float] = None,
+    pivot: List[float] = None,
+    axis: List[float] = None,
+    angle: Optional[float] = None,
     scale: List[float] = None,
     unglue: bool = False
 ) -> str:
@@ -496,7 +509,16 @@ def transform_component(
                    entity so its origin lands here, matching the position_cm
                    that measure reports.
         translate: RELATIVE offset [dx, dy, dz] in CENTIMETRES.
-        rotation:  [rx, ry, rz] in degrees, about the entity's bounds centre.
+        rotation:  [rx, ry, rz] in degrees, about X, then Y, then Z, through
+                   pivot, or else the entity's bounds centre.
+        pivot:     [x, y, z] in CENTIMETRES, the point a turn goes through, in
+                   the same coordinates as position. Lean a backrest about its
+                   bottom edge, swing a door on its hinge line, splay a leg
+                   about its top.
+        axis:      [dx, dy, dz], one direction to turn about, through pivot or
+                   the bounds centre. Use with angle, instead of rotation.
+        angle:     degrees to turn about axis. Positive is anticlockwise
+                   seen from the tip of axis (right-hand rule), as for rotation.
         scale:     [sx, sy, sz] multipliers.
         unglue:    allow a glue-to component to leave its glue plane.
 
@@ -522,6 +544,12 @@ def transform_component(
         arguments["translate"] = translate
     if rotation is not None:
         arguments["rotation"] = rotation
+    if pivot is not None:
+        arguments["pivot"] = pivot
+    if axis is not None:
+        arguments["axis"] = axis
+    if angle is not None:
+        arguments["angle"] = angle
     if scale is not None:
         arguments["scale"] = scale
     if unglue:
@@ -971,6 +999,50 @@ def place_instance(ctx: Context, definition: str, position: List[float],
 
 
 @mcp.tool()
+def add_reference_image(ctx: Context, path: str, width: float,
+                        view: str = "front",
+                        position: Optional[List[float]] = None,
+                        name: Optional[str] = None) -> str:
+    """Place a photo in the model, square-on to a view, to trace over.
+
+    For recreating something from photos: put a front elevation behind the
+    model and snapshot(view="front") shows the two in register. Works best
+    with a photo taken close to square-on; a perspective photo won't line up
+    with an orthographic view, so compare those with snapshot's compare_with.
+
+    The photo goes in a locked group at the top level of the model, on the
+    "Reference images" layer. Hide that layer to take it out of renders. It is
+    not a part, so cut_list and check_model leave it out, but a snapshot
+    framed on the whole model frames it too; zoom on the model's ids instead.
+
+    Args:
+        path:     absolute path to the image file, on the machine running
+                  SketchUp: png, jpg, jpeg, bmp, tif or tga.
+        width:    the image's width in CENTIMETRES. Height follows from its
+                  aspect ratio. Scale it so a known length in the photo
+                  measures true -- the overall width of the piece, say.
+        view:     "front", "back", "left", "right", "top" or "bottom" -- the
+                  snapshot view that sees it square-on and the right way
+                  round.
+        position: [x, y, z] in CENTIMETRES of the image's bottom-left corner,
+                  as that view shows it. Put it behind the model from that
+                  view -- for front, at a y past the model's back -- so the
+                  model draws over it. Exactly on a face's plane the two
+                  flicker against each other.
+        name:     name for the group. Defaults to "Reference: <file name>".
+
+    Returns the group's id and bounds, the image's size in cm and pixels, and
+    whether its layer is visible.
+    """
+    args: Dict[str, Any] = {"path": path, "width": width, "view": view}
+    if position is not None:
+        args["position"] = position
+    if name is not None:
+        args["name"] = name
+    return _call(ctx, "add_reference_image", args)
+
+
+@mcp.tool()
 def create_components(ctx: Context, items: List[Dict[str, Any]]) -> str:
     """Create several primitives in one call and one undo step.
 
@@ -980,8 +1052,9 @@ def create_components(ctx: Context, items: List[Dict[str, Any]]) -> str:
 
     Args:
         items: list of specs, each taking the same fields as create_component:
-               {"type": "cube"|"cylinder"|"sphere"|"cone",
+               {"type": "cube"|"cylinder"|"sphere"|"cone"|"frustum",
                 "position": [x, y, z], "dimensions": [x, y, z],
+                "top_diameter": a frustum's, in the same units,
                 "units": "cm" (default) or "in", "name": optional,
                 "component": optional, true to share a definition}
 
@@ -1082,6 +1155,17 @@ def eval_ruby(
     destroys the solid you meant to keep and returns something that looks
     valid. `Sketchup::Entities` has no `subtract` at all -- only groups and
     component instances do.
+
+    Build scripts: `SU_MCP::Build` runs the tools' own geometry code, so a
+    script needn't re-implement it. Lengths are cm, or mm with `units: "mm"`;
+    parts are entities or entityIDs, and each call returns entities:
+    `part(name, position, size, type:, material:, component:)`,
+    `bore(part, centre, normal, diameter, depth, through:)`, `pocket(part, points,
+    depth)`, `mortise_tenon(mortise, tenon, width:, height:, across:)`,
+    `dovetail(tail, pin, tails:, angle:, across:)`, `finger_joint(a, b,
+    fingers:, across:)`, `instance(definition, position, rotation:, mirror:,
+    name:)`. Each checks and refuses as its tool does, the calls join this
+    operation, and a failed one undoes the whole script.
 
     Constants defined here do NOT leak between calls (each call gets its own
     module scope), and neither do local variables. Pass state via entityIDs.
@@ -1219,7 +1303,8 @@ def snapshot(ctx: Context, width: int = 1600, height: int = 1000,
              zoom: Optional[Union[str, List[int]]] = None,
              camera: Optional[Dict[str, Any]] = None,
              antialias: bool = True, path: Optional[str] = None,
-             compression: float = 0.9, as_image: bool = True):
+             compression: float = 0.9, as_image: bool = True,
+             compare_with: Optional[str] = None):
     """Render the active view and return the image.
 
     Look at the result. Geometry that is wrong -- mirrored, inside out, built
@@ -1246,7 +1331,28 @@ def snapshot(ctx: Context, width: int = 1600, height: int = 1000,
         compression: PNG compression 0..1.
         as_image: Return the render itself, plus JSON metadata. Set false for
                   just the path -- useful when writing a file for a human.
+        compare_with: absolute path to a reference photo (png, jpg, gif or
+                  webp, under 3.75 MB) to return beside the render: render
+                  first, then the photo. Match width and height to the
+                  photo's aspect so the two frame alike.
     """
+    if compare_with is not None:
+        # Checked before rendering, so a wrong path costs no render.
+        photo = os.path.abspath(os.path.expanduser(compare_with))
+        problem = None
+        if not os.path.isfile(photo):
+            problem = f"no file at {photo}"
+        elif os.path.splitext(photo)[1].lower() not in COMPARE_FORMATS:
+            problem = f"it must be a {', '.join(COMPARE_FORMATS)} image"
+        elif os.path.getsize(photo) > MAX_COMPARE_BYTES:
+            problem = ("it is over 3.75 MB, too large to attach as an image; "
+                       "save a smaller copy")
+        elif not as_image:
+            problem = "it returns images, so it can't be used with as_image false"
+        if problem:
+            return json.dumps({"success": False,
+                               "error": f"compare_with: {problem}"})
+
     args: Dict[str, Any] = {
         "width": width, "height": height,
         "antialias": antialias, "compression": compression,
@@ -1271,10 +1377,18 @@ def snapshot(ctx: Context, width: int = 1600, height: int = 1000,
     try:
         rendered = json.loads(result).get("result", {}).get("path")
         if rendered and os.path.isfile(rendered):
+            if compare_with is not None:
+                return [Image(path=rendered), Image(path=photo), result]
             return [Image(path=rendered), result]
     except (ValueError, TypeError, OSError) as e:
         logger.warning(f"snapshot: returning path only, could not attach image: {e}")
     return result
+
+
+# The image types an MCP client can show, and the largest file whose base64
+# stays under 5 MB, the most Claude's API takes for one image.
+COMPARE_FORMATS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+MAX_COMPARE_BYTES = 3_750_000
 
 
 @mcp.tool()
@@ -1550,6 +1664,46 @@ def cut_rebate(ctx: Context, id: int, face: str, edge: str, width: float,
         args["end"] = end
     _shared_edit_args(args, all_instances, make_unique)
     return _call(ctx, "cut_rebate", args)
+
+
+@mcp.tool()
+def cut_hole(ctx: Context, id: int, centre: List[float], normal: List[float],
+             diameter: float, depth: Optional[float] = None, through: bool = False,
+             segments: Optional[int] = None, all_instances: bool = False,
+             make_unique: bool = False) -> str:
+    """Bore a round hole -- dowel, peg, bolt, cable -- into a face of a part.
+
+    No ring of points to work out: the circle is drawn on the face and cut by
+    cut_pocket, so it works on Make.
+
+    Args:
+        id:       entityID of the part (a group or component instance).
+        centre:   the hole's centre [x, y, z] in CENTIMETRES, world space, on
+                  the face to bore into.
+        normal:   that face's normal, e.g. [0, 0, 1] for a top face. Its sign
+                  doesn't matter: the hole always goes into the part.
+        diameter: in centimetres.
+        depth:    how far in, in centimetres. Must stop short of the far side.
+        through:  bore right through to the far side instead of to a depth,
+                  which must then be a parallel face the circle lies wholly on.
+        segments: sides of the polygon the circle is drawn as. Default 24.
+        all_instances, make_unique: for one instance of a shared component --
+                  see cut_pocket.
+
+    Refused, with nothing cut, when the circle isn't wholly on one face --
+    running off its edge into a rounded corner or past a step -- naming the
+    face and how far it overhangs. The result is cut_pocket's (removed_cm3,
+    instances_affected), plus centre_cm, diameter_cm and through.
+    """
+    args = {"id": id, "centre": centre, "normal": normal, "diameter": diameter}
+    if depth is not None:
+        args["depth"] = depth
+    if through:
+        args["through"] = True
+    if segments is not None:
+        args["segments"] = segments
+    _shared_edit_args(args, all_instances, make_unique)
+    return _call(ctx, "cut_hole", args)
 
 
 def _shared_edit_args(args: dict, all_instances: bool, make_unique: bool) -> None:

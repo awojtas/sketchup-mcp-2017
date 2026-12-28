@@ -44,8 +44,14 @@ jobs:
       - name: Instance placement tests
         run: ruby tests/test_place_instance.rb
 
+      - name: Reference image tests
+        run: ruby tests/test_reference_image.rb
+
       - name: Operation nesting tests
         run: ruby tests/test_operations.rb
+
+      - name: Build script API tests
+        run: ruby tests/test_build_api.rb
 
       - name: Export tests
         run: ruby tests/test_export.rb
@@ -62,6 +68,9 @@ jobs:
       - name: Groove and rebate tests
         run: ruby tests/test_grooves.rb
 
+      - name: Hole tests
+        run: ruby tests/test_holes.rb
+
       - name: Inspection tool tests
         run: ruby tests/test_inspection.rb
 
@@ -73,6 +82,9 @@ jobs:
 
       - name: Return value tests
         run: ruby tests/test_return_values.rb
+
+      - name: Rotation tests
+        run: ruby tests/test_rotation.rb
 
       - name: Snapshot, material and part tests
         run: ruby tests/test_snapshot_and_material.rb
