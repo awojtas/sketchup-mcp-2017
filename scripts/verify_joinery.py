@@ -222,6 +222,20 @@ def main():
                {"_ids": ["tail_id", "pin_id"], "tails": 2, "angle": 11.309932},
                [20.8, 19.2], overlap_cm3=40.0)
 
+    print("box corner, finger")
+    # 1.9 cm boards, 14 cm wide, 7 fingers of 2 cm: 7.22 cm3 a finger.
+    corner = [(0, 0, 0, 30, 1.9, 14), (28.1, 0, 0, 1.9, 20, 14)]
+    joint_case(c, "corner finger", "create_finger_joint", corner,
+               {"_ids": ["board1_id", "board2_id"], "fingers": 7},
+               [21.66, 28.88], overlap_cm3=50.54)
+
+    print("rail into post, near the top")
+    # 2x8 rail, 2 cm into a 4.2 cm post. Tenon 4 x 0.667 cm.
+    joint_case(c, "rail", "create_mortise_tenon",
+               [(50, 0, 0, 4.2, 4.2, 40), (22, 1.1, 30, 30, 2, 8)],
+               {"_ids": ["mortise_id", "tenon_id"]},
+               [5.333, 26.667], overlap_cm3=32.0)
+
     print("rejections")
     reject_case(c, "boards that never touch", "create_finger_joint",
                 [(0, 0, 0, 10, 10, 2), (40, 0, 0, 10, 10, 2)],
