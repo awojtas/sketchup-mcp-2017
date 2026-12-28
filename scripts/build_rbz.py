@@ -175,7 +175,7 @@ def main() -> int:
     verify(target, version)
 
     size_kb = target.stat().st_size / 1024
-    print("\nBuilt {} ({:.1f} KB)".format(target.relative_to(ROOT), size_kb))
+    print("\nBuilt {} ({:.1f} KB)".format(target, size_kb))
     return 0
 
 

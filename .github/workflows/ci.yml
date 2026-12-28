@@ -39,7 +39,9 @@ jobs:
       # the loader, main.rb and extension.json at the archive root; nesting
       # them one level deeper installs silently and then does nothing.
       - name: Build the .rbz
-        run: python3 scripts/build_rbz.py --version 0.0.0
+        run: |
+          python3 scripts/build_rbz.py --version 0.0.0
+          python3 scripts/build_rbz.py --version 0.0.0 --output-dir "$RUNNER_TEMP"
 
   client:
     runs-on: ubuntu-latest
