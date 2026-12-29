@@ -3316,6 +3316,8 @@ module SU_MCP
         shared = apply_shared_edit_plan(target, shared)
         entities = target.is_a?(Sketchup::Group) ? target.entities : target.definition.entities
         chains.each do |chain|
+          closed = chain.last[1].distance(chain.first[0]) < 0.01
+          chain = close_with_first(chain, find_edge(entities, chain.first[0], chain.first[1], to_world)) if closed
           # Found afresh for each chain: an earlier sweep may have split edges.
           path = chain.map { |a, b| find_edge(entities, a, b, to_world) }
           first = path.first
@@ -3372,6 +3374,11 @@ module SU_MCP
             loose = edges.select { |e| e.valid? && e.faces.empty? }
             entities.erase_entities(loose) unless loose.empty?
           end
+
+          if closed
+            back = corner.vector_to(chain.last[0]).normalize
+            mitre_loop_start(entities, corner, along, back, size, where)
+          end
         end
 
         after = solid_stats(target)
@@ -3398,6 +3405,70 @@ module SU_MCP
           after: after
         }.merge(shared_edit_result(target, shared))
       }
+    end
+
+    # Follow Me leaves a lump mitre_loop_start can clear only when the closing
+    # edge of a loop runs into the start corner in its own direction; otherwise
+    # it leaves the corner broken. Any edge can close a loop, so restart the
+    # loop to end with its first edge, travelled the way that edge points.
+    def close_with_first(chain, edge)
+      if edge.end.position.distance(chain.first[1]) < 0.01
+        chain.rotate(1)
+      else
+        chain.reverse.map(&:reverse)
+      end
+    end
+
+    # Follow Me does not mitre a closed path where it starts: the closing edge's
+    # sweep stops square against the first edge's, leaving a lump at the corner
+    # capped by the closing profile. Carry the closing sweep's surface on from
+    # that cap to the mitre plane, then erase what bounded the lump.
+    def mitre_loop_start(entities, corner, along, back, size, where)
+      reach = size * 3
+      near = lambda { |f| f.vertices.all? { |v| v.position.distance(corner) < reach } }
+      caps = entities.grep(Sketchup::Face).select do |f|
+        f.normal.parallel?(back) && near.call(f) &&
+          f.vertices.all? { |v| corner.vector_to(v.position) % back > 0.001 }
+      end
+      return if caps.empty?
+      raise "could not tell which face closes the loop at #{where}" if caps.length > 1
+      cap = caps.first
+      depth = corner.vector_to(cap.vertices.first.position) % back
+
+      # Points of the cap slid back along the closing edge onto the mitre plane.
+      mitre = [corner, (along - back).normalize]
+      onto = lambda { |p| Geom.intersect_line_plane([p, back], mitre) }
+      closing = cap.edges.select do |e|
+        other = (e.faces - [cap]).first
+        other && other.normal.perpendicular?(back) && !other.normal.parallel?(along)
+      end
+      added = closing.map do |e|
+        p = e.start.position
+        q = e.end.position
+        pts = [p, q, onto.call(q), onto.call(p)]
+        pts = pts.each_with_object([]) { |pt, all| all << pt unless all.any? { |o| o.distance(pt) < 0.001 } }
+        pts.length >= 3 ? entities.add_face(pts) : nil
+      end.compact
+
+      # The lump lies between the mitre plane and the cap.
+      lump = entities.grep(Sketchup::Face).select do |f|
+        !added.include?(f) && near.call(f) && f.vertices.all? do |v|
+          d = corner.vector_to(v.position)
+          d % (along - back) < 0.001 && d % back < depth + 0.001
+        end
+      end
+      entities.erase_entities(lump) unless lump.empty?
+      loose = entities.grep(Sketchup::Edge).select do |e|
+        e.faces.empty? && [e.start, e.end].all? { |v| v.position.distance(corner) < reach }
+      end
+      entities.erase_entities(loose) unless loose.empty?
+
+      # Merge each new face into the closing sweep's face it continues.
+      seams = added.select(&:valid?).map(&:edges).flatten.uniq.select do |e|
+        e.faces.length == 2 && e.faces[0].normal.parallel?(e.faces[1].normal) &&
+          e.faces[0].normal % e.faces[1].normal > 0
+      end
+      entities.erase_entities(seams) unless seams.empty?
     end
 
     # The edge of entities running between two local points, either way round.
