@@ -816,11 +816,11 @@ module SU_MCP
           elsif e.is_a?(Sketchup::Group)
             label = e.name.to_s.empty? ? "Group##{e.entityID}" : "#{e.name}##{e.entityID}"
             walk.call(e.entities, transform * e.transformation, path + [label],
-                      glued || glue_to_container?(e), (e.manifold? rescue false))
+                      glued || glue_to_container?(e), solid_container?(e))
           elsif e.is_a?(Sketchup::ComponentInstance)
             label = e.definition.name.to_s.empty? ? "Instance##{e.entityID}" : "#{e.definition.name}##{e.entityID}"
             walk.call(e.definition.entities, transform * e.transformation, path + [label],
-                      glued || glue_to_container?(e), (e.manifold? rescue false))
+                      glued || glue_to_container?(e), solid_container?(e))
           end
         end
       end
@@ -901,7 +901,7 @@ module SU_MCP
           next if glue_to_container?(e)
           world = transform * e.transformation
           ents = container_entities(e)
-          if (e.manifold? rescue false)
+          if solid_container?(e)
             faces = ents.grep(Sketchup::Face).map do |f|
               ring = f.outer_loop.vertices.map { |v| v.position.transform(world).to_a }
               rim = f.edges.map do |ed|
@@ -1245,6 +1245,7 @@ module SU_MCP
         next unless e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)
         next if (e.manifold? rescue true)
         ents = e.is_a?(Sketchup::Group) ? e.entities : e.definition.entities
+        next if closed_shell?(ents.grep(Sketchup::Face))
         faces = ents.grep(Sketchup::Face).length
         next if faces < 4   # a single face or two is deliberate, not a broken solid
         # Flat by construction -- a pane, a decal, a cut-out outline. It was
@@ -4956,11 +4957,19 @@ module SU_MCP
 
     # A closed solid: every edge of the part's own faces bounds exactly two of
     # them. A flat figure, such as the template's scale figure, or an open
-    # shell fails. Group#manifold? isn't used because it also fails a board
+    # shell fails. Group#manifold? isn't enough because it also fails a board
     # holding hardware in a sub-group, which is still a part.
     def solid_part?(part)
-      edges = part[:faces].map { |f| f.edges }.flatten.uniq
+      closed_shell?(part[:faces])
+    end
+
+    def closed_shell?(faces)
+      edges = faces.map { |f| f.edges }.flatten.uniq
       !edges.empty? && edges.all? { |e| e.faces.length == 2 }
+    end
+
+    def solid_container?(e)
+      (e.manifold? rescue false) || closed_shell?(container_entities(e).grep(Sketchup::Face))
     end
 
     CUT_LIST_FORMATS = %w[json markdown csv].freeze

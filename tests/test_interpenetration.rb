@@ -82,7 +82,7 @@ class RectFace < Sketchup::Face
   end
 
   def edges
-    ([[@lo, @hi]] + @holes).flat_map do |lo, hi|
+    @edges ||= ([[@lo, @hi]] + @holes).flat_map do |lo, hi|
       ring = corners(lo, hi)
       ring.each_with_index.map { |c, i| SegEdge.new(c, ring[(i + 1) % 4]) }
     end
@@ -120,6 +120,8 @@ end
 
 class SegEdge < Sketchup::Edge
   attr_reader :start, :end
+  attr_accessor :faces
+  def key; [start.position.to_a, self.end.position.to_a].sort; end
   def initialize(a, b); @start = Vertex.new(Geom::Point3d.new(*a)); @end = Vertex.new(Geom::Point3d.new(*b)); end
 end
 
@@ -128,8 +130,13 @@ class Part < Sketchup::Group
   def initialize(id, name, origin, faces, edges)
     @entityID = id; @name = name; @entities = faces + edges
     @transformation = Geom::Transformation.new(origin)
+    # Each face's edges learn every face that shares them, as SketchUp's do.
+    by_key = Hash.new { |h, k| h[k] = [] }
+    faces.each { |f| f.edges.each { |e| by_key[e.key] << f } }
+    faces.each { |f| f.edges.each { |e| e.faces = by_key[e.key] } }
   end
-  def manifold?; true; end
+  # Like SketchUp's, false for a part holding a sub-group, closed or not.
+  def manifold?; @entities.none? { |e| e.is_a?(Sketchup::Group) }; end
 end
 
 # A group holding only other groups: never a solid itself.
@@ -259,8 +266,16 @@ board = box(1, "Board", [0, 0, 0], [10, 10, 2])
 board.entities << box(2, "Screw", [4, 4, 0], [1, 1, 2])
 check("hardware set into a part is not reported against it",
       scan.call(board)[:pairs].empty?)
+# SketchUp calls the board not manifold for holding the screw (#130); its own
+# faces still close, so it is still a part to check.
+check("a part holding hardware is still checked against others",
+      scan.call(board, box(3, "Rail", [5, 5, 1], [10, 2, 2]))[:pairs].length == 1)
+board_faces = server.send(:each_world_face, FakeModel.new([board])).select { |f| f[:path] == ["Board#1"] }
+check("its faces are a solid's, so back-to-back contact is not an overlap",
+      board_faces.length == 6 && board_faces.all? { |f| f[:solid] }, board_faces.map { |f| f[:solid] }.inspect)
 
-open_shell = box(2, "Panel", [1, 1, 1], [1, 1, 1])
+# A box missing its top.
+open_shell = Part.new(2, "Panel", [1, 1, 1], box_faces([1, 1, 1])[0..-2], box_edges([0, 0, 0], [1, 1, 1]))
 open_shell.define_singleton_method(:manifold?) { false }
 check("a part that is not a closed solid is left to open_shells",
       scan.call(box(1, "A", [0, 0, 0], [4, 4, 4]), open_shell)[:checked] == 0)
