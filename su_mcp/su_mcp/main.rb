@@ -5447,9 +5447,11 @@ module SU_MCP
         raw_result, printed = evaluate(code, "(mcp eval_ruby)", "eval_ruby", undo_name, timeout_s, wrap_undo)
       rescue CodeFailed => failed
         e = failed.error
+        # Joined, handle_tool_call says the outer operation went.
+        undone = failed.undone ? " That undid everything the script had done." : ""
         if e.is_a?(Timeout::Error)
           warn "eval_ruby timed out after #{timeout_s}s"
-          raise "Ruby evaluation timed out after #{timeout_s}s (hint: pass {\"timeout\": N} to increase)"
+          raise "Ruby evaluation timed out after #{timeout_s}s (hint: pass {\"timeout\": N} to increase).#{undone}"
         end
         error "eval_ruby error: #{e.class}: #{e.message}"
         debug((e.backtrace || []).first(10).join("\n"))
@@ -5461,9 +5463,6 @@ module SU_MCP
         # extension's own frames.
         user_frames = (e.backtrace || []).select { |f| f.include?("(mcp eval_ruby)") }
         location = user_frames.first ? " at #{user_frames.first.sub('(mcp eval_ruby):', 'line ')}" : ""
-        # Joined, handle_tool_call says the outer operation went.
-        undone = failed.undone_by ? " That undid everything the script had done." : ""
-
         raise "#{e.class}: #{e.message}#{location}#{undone}"
       end
 
@@ -5495,14 +5494,15 @@ module SU_MCP
     end
 
     # What evaluate raises: the code's own error, what it printed first, and
-    # whether the operation was undone. undone_by names the Build tool whose
-    # failure undid it. rolled_back is false only when the script rescued that
-    # failure and carried on outside the operation.
+    # whether the operation was undone. undone is true when it was evaluate's
+    # own, whether a Build call or evaluate aborted it; joined to an outer one,
+    # handle_tool_call says that went. rolled_back is false only when the
+    # script rescued a Build failure and carried on outside the operation.
     class CodeFailed < StandardError
-      attr_reader :error, :printed, :undone_by, :rolled_back
-      def initialize(error, printed, undone_by, rolled_back)
+      attr_reader :error, :printed, :undone, :rolled_back
+      def initialize(error, printed, undone, rolled_back)
         super(error.message)
-        @error, @printed, @undone_by, @rolled_back = error, printed, undone_by, rolled_back
+        @error, @printed, @undone, @rolled_back = error, printed, undone, rolled_back
       end
     end
 
@@ -5546,13 +5546,12 @@ module SU_MCP
         end
       end
 
-      script_undone = nil
+      own = nil
       rescued_failure = false
       begin
         Timeout::timeout(timeout_s, Timeout::Error) do
           if wrap_undo && Sketchup.active_model
             model = Sketchup.active_model
-            own = nil
             aborted = nil
             committed = false
             begin
@@ -5571,12 +5570,10 @@ module SU_MCP
                 if own
                   @outer_operation = false
                   @outer_aborted = stale
-                  script_undone = aborted
                 end
               end
               # Only reached when the script rescued the failure and carried on.
               if aborted
-                script_undone = nil  # this message says so itself
                 rescued_failure = true
                 raise "#{aborted} failed and aborted the script's operation, so what " \
                       "the script did before it was undone; what it did after " \
@@ -5598,7 +5595,7 @@ module SU_MCP
       # and the run's record lost the error.
       rescue StandardError, ScriptError, SystemStackError => e
         rolled_back = wrap_undo && !Sketchup.active_model.nil? && !rescued_failure
-        raise CodeFailed.new(e, captured.string, script_undone, rolled_back)
+        raise CodeFailed.new(e, captured.string, own == true && rolled_back, rolled_back)
       end
       [raw_result, captured.string]
     end

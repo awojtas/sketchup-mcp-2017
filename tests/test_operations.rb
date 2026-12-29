@@ -128,7 +128,8 @@ model = fresh_model
 server.send(:transaction, "action" => "start")
 err = call(server, "eval_ruby", "code" => "raise 'boom'")
 check("failed eval_ruby in a transaction: the transaction is aborted",
-      model.operations == [[:start, "MCP transaction"], [:abort]] && err.include?(ABORTED),
+      model.operations == [[:start, "MCP transaction"], [:abort]] && err.include?(ABORTED) &&
+        !err.include?("undid everything the script had done"),
       [model.operations, err].inspect)
 server.send(:transaction, "action" => "abort")
 
