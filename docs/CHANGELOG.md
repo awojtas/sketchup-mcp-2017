@@ -2,6 +2,52 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.2.0] — 2026-12-30
+
+Everything merged since v3.1.0. **Update both the extension (`.rbz`) and
+the client.** `PROTOCOL` goes from 19 to 20, and a client refuses to run
+tools against an extension whose number differs.
+
+### Added
+
+- **`new_model`.** Starts a fresh model without the "Save changes?"
+  prompt. A modified model is refused unless `unsaved` is `"save"` or
+  `"discard"`. Refused inside a batch or transaction, and on macOS.
+- **`stop_timers`.** Stops the timers that `eval_ruby` or `run_script`
+  code started and that are still running, leaving other extensions'
+  timers alone. A one-shot timer started from that code now fires once,
+  even when its block opens a dialog.
+
+### Changed
+
+- `eval_ruby` and `run_script` refuse code that calls `Sketchup.file_new`,
+  `Sketchup.open_file`, `UI.messagebox`, `UI.inputbox`, `UI.savepanel`,
+  `UI.openpanel` or `UI.select_directory`. Those open a dialog that blocks
+  the server until a person dismisses it.
+- While a call is stuck in SketchUp, a new connection is answered with a
+  busy error naming the stuck tool, instead of no answer at all. Before,
+  only quitting SketchUp recovered.
+- `export_scene` refuses `obj` unless SketchUp is Pro (or in its Pro
+  trial), and points to `dae`. On Make the OBJ exporter never returned and
+  wedged the server.
+- `add_reference_image`'s description warns that photos for opposite
+  views cover each other, so one renders mirrored unless the other is
+  hidden.
+
+### Fixed
+
+- `check_model` treats a board holding hardware (a screw or other closed
+  sub-group) as a solid, as `cut_list` does: it is no longer listed as an
+  open shell, and is checked for interpenetration and contact.
+- A failed `eval_ruby` script says it was undone whenever it was, not only
+  when a Build call aborted it.
+- `compare_skp` on the open model's own file gives the copy a GUID of its
+  own, so SketchUp no longer refuses it as the model itself.
+- `chamfer_edges` and `fillet_edges` on a closed loop mitre the start
+  corner instead of leaving a lump there or rolling back.
+- `snapshot` centres perspective framing on the subject, and
+  `zoom="extents"` leaves hidden entities and hidden layers out.
+
 ## [3.1.0] — 2026-12-29
 
 Everything merged since v3.0.0. **Upgrade the client and the `.rbz`
