@@ -25,7 +25,7 @@ Ruby 2.2 compatibility is additionally enforced on every release by `scripts/che
 | `eval_ruby` | `Sketchup.version` returned `"17.2.2555"` |
 | `create_component` | Cube created, entity id returned |
 | `get_selection` | Returned an empty selection without error |
-| `export` → `obj` | **Succeeded** — see below; this was not expected |
+| `export` → `obj` | Succeeded under the Pro trial only — after it, it hangs; see below |
 
 ## Corrections to earlier assumptions
 
@@ -37,19 +37,17 @@ This was assumed `false` on Make: the obvious reading of the name, and what the 
 
 **The likely explanation is the 30-day Pro trial.** SketchUp Make 2017 includes a Pro trial on a fresh install, so a newly-installed copy is effectively Pro for its first month. The test machine was installed on 2026-07-25, putting trial expiry around 2026-08-24.
 
-Either way, a gate of the form `raise unless Sketchup.is_pro?` does **not** reliably distinguish Make from Pro — it reports the *current entitlement*, not the edition. One was added to `export_scene` for OBJ and has since been removed.
+Either way, `Sketchup.is_pro?` does **not** distinguish Make from Pro — it reports the *current entitlement*, not the edition. That is what matters for Pro-only features, though: they work exactly while it is true. `solid_op` and OBJ export both gate on it.
 
-### OBJ export works on Make 2017 — but see the trial caveat
+### OBJ export works on Make 2017 only during the Pro trial
 
 The widely-repeated claim is that OBJ is a Pro-only exporter absent from Make. On the test machine, `export` with `format: "obj"` completed and wrote a real 1720-byte file plus a `.mtl` sidecar. COLLADA (11053 bytes) and PNG (13643 bytes) likewise.
 
 **This was almost certainly observed under an active Pro trial**, and the two facts are consistent: `is_pro?` was `true` at the time. So it does not establish that Make ships the OBJ exporter — only that this install had it while entitled to Pro.
 
-What happens once the trial lapses is **untested**. The conventional claim may well be correct for post-trial Make, in which case OBJ export will start failing.
+After the trial it does not fail cleanly. Re-tested in December 2026 on the same install, `model.export` for OBJ on an untitled model **never returned**: no file, no dialog, flat CPU. Every later request queued behind it, and Stop/Start Server did not recover it, since the stuck call is still on the stack. Only quitting SketchUp did.
 
-That doesn't change the fix. The guard that was removed (`if Sketchup.require("sketchup.rb")`) was broken regardless — it blocked exports that demonstrably worked. And `perform_export` degrades honestly: if the exporter disappears when the trial ends, `model.export` returns falsy or raises, and the caller gets "OBJ exporter is not available in this SketchUp edition" rather than silence.
-
-Re-testing exports after 2026-08-24 would settle it.
+So `export_scene` refuses `obj` unless `is_pro?` is true, before calling the exporter, and points to `dae`. COLLADA exported fine in the same session.
 
 ## Ruby API gaps and traps on 2017
 

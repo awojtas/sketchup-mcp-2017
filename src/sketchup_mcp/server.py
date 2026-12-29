@@ -656,8 +656,8 @@ def export_scene(
                 file. Refused for a model that has never been saved: save it
                 first, or export an image.
                 "dae" -- COLLADA, a 3D model.
-                "obj" -- may need SketchUp Pro, failing on Make with "exporter
-                is not available". Use dae there.
+                "obj" -- SketchUp Pro only. Refused on Make, where the
+                exporter hangs SketchUp instead of failing. Use dae there.
                 "stl" -- disabled: on Make 2017 it hangs SketchUp without
                 writing a file. Use File > Export in SketchUp instead.
         width, height: image size in pixels. png and jpg only.
