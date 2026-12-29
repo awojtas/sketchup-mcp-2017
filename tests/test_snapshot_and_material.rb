@@ -92,11 +92,17 @@ class FakeMaterials
   def add(name); @added << name; @all[name] = FakeMaterial.new(name); end
 end
 
+class FakeLayer
+  def initialize(visible); @visible = visible; end
+  def visible?; @visible; end
+end
+
 class FakePart
-  attr_accessor :material
+  attr_accessor :material, :hidden, :layer
   attr_reader :entityID
   def initialize(id, bounds = nil); @entityID = id; @bounds = bounds; end
   def bounds; @bounds; end
+  def visible?; !hidden; end
 end
 
 class FakeView
@@ -120,7 +126,7 @@ end
 class FakeModel
   attr_reader :materials, :active_view, :selection
   attr_accessor :parts
-  attr_writer :bounds
+  attr_writer :bounds, :entities
   def initialize(materials: FakeMaterials.new, view: nil, selection: [], parts: {})
     @materials = materials
     @active_view = view
@@ -129,6 +135,7 @@ class FakeModel
   end
   def find_entity_by_id(id); @parts[id]; end
   def bounds; @bounds || box([0, 0, 0], [100, 50, 20]); end
+  def entities; @entities || [FakePart.new(1, bounds)]; end
 end
 
 $failures = 0
@@ -229,6 +236,32 @@ end
 
 def snug?(f); f > 0.85 && f <= 1.0; end
 
+# Where the boxes land in the image, as [[left, right], [bottom, top]] with
+# the frame's edges at -1 and +1. fill only reports the side nearest an edge,
+# so a subject pushed into one corner with a wide margin opposite passed it.
+def spans(cam, boxes, aspect = 1.6)
+  sub = lambda { |a, b| (0..2).map { |i| a[i] - b[i] } }
+  dot = lambda { |a, b| (0..2).inject(0.0) { |s, i| s + a[i] * b[i] } }
+  cross = lambda { |a, b| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+  unit = lambda { |a| l = Math.sqrt(dot[a, a]); a.map { |v| v / l } }
+  d = unit[sub[cam.eye.to_a, cam.target.to_a]]
+  r = unit[cross[cam.up.to_a, d]]
+  u = cross[d, r]
+  t = Math.tan(cam.fov * Math::PI / 360)
+  pts = boxes.flat_map { |b| (0..7).map { |i| b.corner(i).to_a } }.map do |p|
+    rel = sub[p, cam.eye.to_a]
+    depth = -dot[rel, d]
+    [dot[rel, r] / (depth * t * aspect), dot[rel, u] / (depth * t)]
+  end
+  [pts.map(&:first).minmax, pts.map(&:last).minmax]
+end
+
+# Centred on both axes, and reaching the 5% margin on the tighter one.
+def framed?(s)
+  centred = s.all? { |lo, hi| (lo + hi).abs < 0.01 }
+  centred && s.map { |lo, hi| hi - lo }.max.between?(2 / 1.1 - 0.01, 2 / 1.1 + 1e-9)
+end
+
 model, user = fresh
 server.send(:snapshot, "view" => "front")
 view = model.active_view
@@ -265,9 +298,10 @@ server.send(:snapshot, "view" => "iso", "zoom" => [5])
 view = model.active_view
 f = fill(view.rendered_with, [leg.bounds])
 check("zoom ids: those entities fill the frame", snug?(f), f)
-check("zoom ids: centred on them",
-      view.rendered_with.target.to_a.zip([205, 205, 35]).all? { |a, b| (a - b).abs < 1e-9 },
-      view.rendered_with.target.to_a.inspect)
+# Issue #127: perspective drew near corners bigger than far ones, so aiming
+# at the middle of the box left the subject low and to one side.
+s = spans(view.rendered_with, [leg.bounds])
+check("zoom ids: centred in the image and filling it", framed?(s), s.inspect)
 
 # Issue #70: five 10 cm parts in a row, and a lone flat box. View#zoom fitted
 # a sphere round them, so the row took a quarter of the frame and the box 35%.
@@ -277,6 +311,9 @@ row = (0..4).map { |i| FakePart.new(10 + i, box([i * 20, 0, 0], [i * 20 + 10, 10
   server.send(:snapshot, "view" => name, "zoom" => row.map(&:entityID))
   f = fill(model.active_view.rendered_with, row.map(&:bounds))
   check("#{name}: a row of parts fills the frame", snug?(f), f)
+  next unless name == "iso"
+  s = spans(model.active_view.rendered_with, row.map(&:bounds))
+  check("iso: the row is centred and fills the frame", framed?(s), s.inspect)
 end
 
 model, = fresh
@@ -284,6 +321,20 @@ model.bounds = box([0, 0, 0], [30, 20, 10])
 server.send(:snapshot, "view" => "iso", "zoom" => "extents")
 f = fill(model.active_view.rendered_with, [model.bounds])
 check("iso extents: a lone box fills the frame", snug?(f), f)
+s = spans(model.active_view.rendered_with, [model.bounds])
+check("iso extents: the box is centred and fills the frame", framed?(s), s.inspect)
+
+# Issue #127: with the rest hidden, extents still framed the whole model.
+shown = FakePart.new(1, box([0, 0, 0], [30, 20, 10]))
+hidden = FakePart.new(2, box([500, 500, 0], [900, 900, 200]))
+hidden.hidden = true
+tagged_off = FakePart.new(3, box([-900, -900, 0], [-500, -500, 200]))
+tagged_off.layer = FakeLayer.new(false)
+model, = fresh
+model.entities = [shown, hidden, tagged_off]
+server.send(:snapshot, "view" => "iso", "zoom" => "extents")
+s = spans(model.active_view.rendered_with, [shown.bounds])
+check("iso extents: hidden parts and hidden layers are left out", framed?(s), s.inspect)
 
 model, = fresh
 model.bounds = box([0, 0, 0], [30, 20, 10])
@@ -304,11 +355,15 @@ check("zoom alone: keeps the camera's direction",
       was.zip(now).all? { |a, b| (a - b).abs < 1e-9 }, [was, now].inspect)
 f = fill(shot, [model.bounds])
 check("zoom alone: the whole model fills the frame", snug?(f), f)
+s = spans(shot, [model.bounds])
+check("zoom alone: centred, from any orbit", framed?(s), s.inspect)
 
 model, = fresh(selection: [leg])
 server.send(:snapshot, "zoom" => "selection")
 f = fill(model.active_view.rendered_with, [leg.bounds])
 check("zoom selection: the selection fills the frame", snug?(f), f)
+s = spans(model.active_view.rendered_with, [leg.bounds])
+check("zoom selection: centred and filling it", framed?(s), s.inspect)
 
 model, = fresh
 server.send(:snapshot, {})

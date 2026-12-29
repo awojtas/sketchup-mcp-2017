@@ -1446,7 +1446,7 @@ def snapshot(ctx: Context, width: int = 1600, height: int = 1000,
               the shot on zoom, or the whole model. Front looks along +Y;
               iso is from front-right, above, in perspective; the others are
               orthographic, so they measure true.
-        zoom: "extents" (whole model), "selection", or a list of entity ids
+        zoom: "extents" (everything visible), "selection", or a list of entity ids
               to fill the frame with. Works with view, camera, or on its own.
               Whenever view or zoom is given, the user's camera is put back
               after the render.
