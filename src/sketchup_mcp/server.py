@@ -1100,16 +1100,17 @@ def add_reference_image(ctx: Context, path: str, width: float,
     with a photo taken close to square-on; a perspective photo won't line up
     with an orthographic view, so compare those with snapshot's compare_with.
 
-    The photo goes in a locked group at the top level of the model, on the
-    "Reference images" layer. Hide that layer to take it out of renders. It is
+    The photo goes in a locked group at the top level of the model, on a
+    layer for its view: "Reference images: front", "Reference images: back"
+    and so on. Hide a layer to take that view's photos out of renders. It is
     not a part, so cut_list and check_model leave it out, but a snapshot
     framed on the whole model frames it too; zoom on the model's ids instead.
 
     Photos for opposite views -- front and back, left and right, top and
     bottom -- each end up between the model and the other's camera, and
     SketchUp draws an image's back face mirrored. So snapshot(view="back")
-    shows the front photo, reversed, over the back one. Hide or delete the
-    opposite photo before rendering that view.
+    shows the front photo, reversed, over the back one. Hide the opposite
+    view's layer before rendering that view.
 
     Args:
         path:     absolute path to the image file, on the machine running
