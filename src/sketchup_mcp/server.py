@@ -1070,6 +1070,12 @@ def add_reference_image(ctx: Context, path: str, width: float,
     not a part, so cut_list and check_model leave it out, but a snapshot
     framed on the whole model frames it too; zoom on the model's ids instead.
 
+    Photos for opposite views -- front and back, left and right, top and
+    bottom -- each end up between the model and the other's camera, and
+    SketchUp draws an image's back face mirrored. So snapshot(view="back")
+    shows the front photo, reversed, over the back one. Hide or delete the
+    opposite photo before rendering that view.
+
     Args:
         path:     absolute path to the image file, on the machine running
                   SketchUp: png, jpg, jpeg, bmp, tif or tga.
