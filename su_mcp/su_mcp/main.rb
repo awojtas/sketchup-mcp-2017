@@ -5621,6 +5621,7 @@ module SU_MCP
               "operation you opened yourself. Pass wrap_undo: false if you " \
               "genuinely need to drive undo from inside eval_ruby."
       end
+      refuse_modal!(code, "eval_ruby")
       undo_name = params["undo_name"] || "MCP eval_ruby"
 
       debug "Evaluating Ruby code (#{code.bytesize} bytes, timeout=#{timeout_s}s, wrap_undo=#{wrap_undo})"
@@ -5673,6 +5674,26 @@ module SU_MCP
         data[:inspect] = (raw_result.inspect[0, 10_000] rescue raw_result.to_s[0, 10_000])
       end
       { success: true, result: data }
+    end
+
+    # Calls that open a modal dialog. Reached from a tool call, one blocks the
+    # server until a person dismisses it: Sketchup.file_new on a just-saved
+    # model still asked "Save changes?" (#140). Moved into UI.start_timer to
+    # dodge that, SketchUp fired the one-shot timer again while its dialog was
+    # up, and the prompt came back after every Cancel.
+    MODAL_CALLS = /\b(?:Sketchup\s*\.\s*(?:file_new|open_file)|
+                      UI\s*\.\s*(?:messagebox|inputbox|savepanel|openpanel|select_directory))\b/x
+
+    def refuse_modal!(code, tool)
+      # A script saved as Latin-1 isn't valid UTF-8, and matching would raise.
+      call = code.scrub[MODAL_CALLS]
+      return unless call
+      raise "#{tool} refused: #{call.gsub(/\s+/, '')} opens a modal dialog, which " \
+            "blocks this server until someone at SketchUp dismisses it, and " \
+            "from a UI.start_timer block SketchUp raises it again after every " \
+            "dismissal. Nothing was run. Opening, closing and saving documents " \
+            "is the user's job: ask them. Return a message in the result " \
+            "instead of showing one."
     end
 
     # What evaluate raises: the code's own error, what it printed first, and
@@ -5831,6 +5852,7 @@ module SU_MCP
       @run_count = (@run_count || 0) + 1
       run_id = (params["run_id"] || "run-#{@run_count}").to_s
       code = File.open(path, "r:bom|utf-8") { |f| f.read }
+      refuse_modal!(code, "run_script")
 
       run = { run_id: run_id, path: path, status: "running" }
       @runs.delete(run_id)

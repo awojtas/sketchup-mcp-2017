@@ -65,7 +65,7 @@ tick error: execution expired
   (mcp eval_ruby):2:in `open_file'
 ```
 
-Worse, a modal dialog blocks the call until a human dismisses it, so the agent cannot recover on its own. Meanwhile, requests on a new connection, which the client opens after a read timeout, are refused with a busy error naming the stuck tool. Opening and closing documents is the user's job — ask, don't drive it.
+Worse, a modal dialog blocks the call until a human dismisses it, so the agent cannot recover on its own. Meanwhile, requests on a new connection, which the client opens after a read timeout, are refused with a busy error naming the stuck tool. Wrapping the call in `UI.start_timer` makes it worse: SketchUp re-fires the timer while its dialog is up, so the prompt returns after every dismissal. `eval_ruby` and `run_script` refuse the known modal calls by name (`MODAL_CALLS` in `main.rb`). Opening and closing documents is the user's job — ask, don't drive it.
 
 ### SketchUp silently reverts some edits
 

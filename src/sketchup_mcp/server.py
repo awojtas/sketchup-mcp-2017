@@ -1205,6 +1205,12 @@ def eval_ruby(
     succeed while changing nothing. To undo, use the `undo_last` tool; to roll
     back an operation you opened yourself, use `transaction(action="abort")`.
 
+    No dialogs. Code naming `Sketchup.file_new`, `Sketchup.open_file`,
+    `UI.messagebox`, `UI.inputbox`, `UI.savepanel`, `UI.openpanel` or
+    `UI.select_directory` is refused unrun: a modal blocks SketchUp until a
+    person dismisses it, and from `UI.start_timer` it keeps coming back.
+    Opening, closing and saving documents is the user's job: ask them.
+
     Boolean/solid operations: prefer the `solid_op` tool. `Group#subtract`
     subtracts the RECEIVER from the ARGUMENT, which reads backwards, and both
     operands are consumed and replaced by a new group. Getting it wrong
@@ -1281,7 +1287,8 @@ def run_script(
     The script is one operation: it is kept if the script finishes, and undone
     entirely if it raises or runs past timeout_s. A failure reports the error
     class, message and the frames inside the script's own file, as
-    `path:line`.
+    `path:line`. A script that names a dialog call is refused unrun, as in
+    eval_ruby.
 
     Args:
         path: The script's absolute path, as SketchUp's machine sees it.
