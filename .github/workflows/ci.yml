@@ -56,6 +56,9 @@ jobs:
       - name: run_script tests
         run: ruby tests/test_run_script.rb
 
+      - name: new_model and timer tests
+        run: ruby tests/test_new_model.rb
+
       - name: Export tests
         run: ruby tests/test_export.rb
 
