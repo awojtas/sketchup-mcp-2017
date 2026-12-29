@@ -143,7 +143,8 @@ $cut_done = false
 err = script(server, 'r = SU_MCP::Build.part("Rail", [0, 0, 0], [60, 4, 8]); ' \
                      'begin; SU_MCP::Build.bore(r, [30, 2, 8], [0, 0, 1], 1, 1); rescue; end; 1')
 check("rescued failure: still reported, and the operation aborted once",
-      err.to_s.include?("cut_hole failed") && model.operations == [[:start, "MCP eval_ruby"], [:abort]],
+      err.to_s.include?("cut_hole failed") && model.operations == [[:start, "MCP eval_ruby"], [:abort]] &&
+        !err.to_s.include?("undid everything the script had done"),
       [err, model.operations].inspect)
 $after_volume = 900.0
 

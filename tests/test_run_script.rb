@@ -252,6 +252,8 @@ rescue StandardError => e
   e.message
 end
 check("eval_ruby: still names its own line", err.to_s.include?("at line 2"), err.inspect)
+check("eval_ruby: says its operation was undone", err.to_s.include?("undid everything the script had done"),
+      err.inspect)
 
 # The time limit of the request is the tool's own when that is longer.
 limit = lambda { |name, args| server.send(:time_limit, "method" => "tools/call", "params" => { "name" => name, "arguments" => args }) }
