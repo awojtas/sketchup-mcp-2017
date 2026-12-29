@@ -4748,8 +4748,16 @@ module SU_MCP
             perspective = cam.perspective?
             fov = perspective ? cam.fov : 30.0
           end
-          corners = (zoom_to || [model]).flat_map do |e|
-            bb = e.bounds
+          boxes = (zoom_to || []).map(&:bounds)
+          unless zoom_to
+            # model.bounds counts hidden geometry, so a part shown alone came
+            # out a speck in the middle of the frame (#127). One box, not one
+            # per entity, so a model of loose edges stays quick to frame.
+            seen = Geom::BoundingBox.new
+            model.entities.each { |e| seen.add(e.bounds) if e.visible? && (e.layer.nil? || e.layer.visible?) }
+            boxes = [seen]
+          end
+          corners = boxes.flat_map do |bb|
             bb.empty? ? [] : (0..7).map { |i| bb.corner(i).to_a }
           end
           corners = [[0.0, 0.0, 0.0]] if corners.empty?
@@ -4790,17 +4798,31 @@ module SU_MCP
         # SketchUp's fov is the vertical angle; the image's aspect sets the rest.
         tan_v = Math.tan(fov * Math::PI / 360) / FRAME_MARGIN
         tan_h = tan_v * aspect
-        distance = points.map do |p|
-          rel = (0..2).map { |i| p[i] - target[i] }
-          depth = dot[rel, d]
-          [depth + dot[rel, r].abs / tan_h, depth + dot[rel, u].abs / tan_v].max
-        end.max
+        # Near corners draw bigger than far ones, so aiming at the middle of
+        # the box left it low and to one side (#127). Back off until the
+        # tighter axis just fits both ways, then slide the eye across until
+        # the subject's edges sit equally far from each side of the image.
+        reach = lambda do |cs, tan|
+          (cs.zip(zs).map { |c, z| c + tan * z }.max + cs.zip(zs).map { |c, z| tan * z - c }.max) / (2 * tan)
+        end
+        ez = [reach[xs, tan_h], reach[ys, tan_v], zs.max + 1.0].max
+        centre = lambda do |cs|
+          lo, hi = cs.min, cs.max
+          60.times do
+            m = (lo + hi) / 2.0
+            seen = cs.zip(zs).map { |c, z| (c - m) / (ez - z) }
+            seen.max + seen.min > 0 ? lo = m : hi = m
+          end
+          (lo + hi) / 2.0
+        end
+        ex, ey = centre[xs], centre[ys]
+        eye = (0..2).map { |i| r[i] * ex + u[i] * ey + d[i] * ez }
+        target = (0..2).map { |i| eye[i] - d[i] * (ez - mid[zs]) }
       else
         # Far enough back that the near clipping plane cuts nothing.
         distance = [xs.max - xs.min, ys.max - ys.min, zs.max - zs.min, 100.0].max * 2
+        eye = (0..2).map { |i| target[i] + d[i] * distance }
       end
-      distance = [distance, 1.0].max
-      eye = (0..2).map { |i| target[i] + d[i] * distance }
 
       camera = Sketchup::Camera.new(Geom::Point3d.new(*eye), Geom::Point3d.new(*target),
                                     Geom::Vector3d.new(*u), perspective, fov)
