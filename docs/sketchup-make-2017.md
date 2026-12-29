@@ -71,7 +71,7 @@ Wrapping the call in `rescue nil` hides the failure and leaves the definitions i
 You cannot insert a component or model into itself.
 ```
 
-Straight after `model.save(path)`, `definitions.load(path)` raises this. Load a copy of the file instead; `compare_skp` does.
+Straight after `model.save(path)`, `definitions.load(path)` raises this. It goes by the model's GUID, not the path, so a byte copy of the file is refused as well. The GUID is the 16 bytes straight after the version string in the file's header; `compare_skp` loads a copy with those replaced.
 
 ### `pushpull` follows the face normal, so cutting in is always negative
 

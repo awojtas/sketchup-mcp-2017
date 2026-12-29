@@ -136,14 +136,16 @@ class FakeEntities < Array
 end
 
 class FakeDefinitions < Array
-  attr_accessor :file, :loaded_from
-  # Like SketchUp, refuses the open model's own file.
+  attr_accessor :file, :loaded_from, :loaded_bytes
+  # Like SketchUp, refuses a file carrying the open model's GUID, whatever
+  # its path: a byte copy of the model's own file is refused too.
   def load(path)
-    if !$model.path.empty? && File.identical?(path, $model.path)
+    if !$model.path.empty? && skp_guid(path) == skp_guid($model.path)
       raise ArgumentError, "You cannot insert a component or model into itself."
     end
     @loaded_from = path
     raise "the copy is gone already" unless File.file?(path)
+    @loaded_bytes = File.binread(path)
     file.call
   end
   # Like the real one, a single pass: what a removed definition used only
@@ -163,6 +165,14 @@ class FakeDefinitions < Array
     end
   end
 end
+
+# The 16 bytes after the version string, as in a file SketchUp 2017 saved.
+def skp_guid(path)
+  File.binread(path, 16, SKP_HEADER.bytesize)
+end
+
+SKP_HEADER = ("\xFF\xFE\xFF\x0E".b + "SketchUp Model".encode("UTF-16LE").b +
+              "\xFF\xFE\xFF\x0B".b + "{17.2.2555}".encode("UTF-16LE").b).freeze
 
 class FakeList < Array
   def remove(item); delete(item); end
@@ -341,7 +351,8 @@ end
 
 puts "compare_skp"
 skp = File.join(Dir.tmpdir, "test_cut_list_bench.skp")
-File.write(skp, "")
+file_guid = "\xDD\xC2\xDF\x48\x24\x02\x3B\x4E\x87\x1A\xD0\x31\x8D\x98\xBC\x10".b
+File.binwrite(skp, SKP_HEADER + file_guid + "\xFF\xFE\xFF\x00rest of the model".b)
 
 # A fresh model holding the bench, an unused definition the user keeps, and
 # a file whose contents are built on demand, as definitions.load would.
@@ -405,8 +416,33 @@ own = server.send(:compare_skp, "path" => skp)[:result]
 copy = $model.definitions.loaded_from
 check("the open model's own file is compared, from a copy", own[:match] && copy != skp, [copy, own].inspect)
 check("the copy keeps the file's name", File.basename(copy) == File.basename(skp), copy)
+check("the file itself keeps its GUID", skp_guid(skp) == file_guid, skp_guid(skp).unpack("H*"))
+bytes = File.binread(skp)
+at = SKP_HEADER.bytesize
+loaded = $model.definitions.loaded_bytes
+check("the copy differs from the file in its GUID alone",
+      loaded.bytesize == bytes.bytesize && loaded.byteslice(at, 16) != file_guid &&
+      loaded.byteslice(0, at) == bytes.byteslice(0, at) && loaded.byteslice(at + 16..-1) == bytes.byteslice(at + 16..-1),
+      loaded.unpack("H*"))
+check("a version 4 GUID", loaded.getbyte(at + 7) >> 4 == 4 && loaded.getbyte(at + 8) >> 6 == 2, loaded.byteslice(at, 16).unpack("H*"))
 check("and is deleted afterwards", !File.exist?(copy) && !File.exist?(File.dirname(copy)), copy)
 check("the file itself is untouched", File.file?(skp))
+
+not_skp = File.join(Dir.tmpdir, "test_cut_list_not_a_model.skp")
+File.binwrite(not_skp, "PK\x03\x04 not a SketchUp file".b)
+compare_fixture(oak, 758)
+$model.path = not_skp
+$model.definitions.loaded_from = nil
+copies = Dir.glob(File.join(Dir.tmpdir, "sketchup_mcp_compare*"))
+begin
+  server.send(:compare_skp, "path" => not_skp)
+  check("a file with no SketchUp header is refused", false, "it compared")
+rescue RuntimeError => e
+  check("a file with no SketchUp header is refused", e.message.include?("doesn't start like a SketchUp file"), e.message)
+  check("before anything is loaded", $model.definitions.loaded_from.nil?, $model.definitions.loaded_from)
+  check("and its copy is deleted", Dir.glob(File.join(Dir.tmpdir, "sketchup_mcp_compare*")) == copies)
+end
+File.delete(not_skp)
 
 compare_fixture(oak, 758)
 $model.path = skp
