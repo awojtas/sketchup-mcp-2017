@@ -255,6 +255,52 @@ check("eval_ruby: still names its own line", err.to_s.include?("at line 2"), err
 check("eval_ruby: says its operation was undone", err.to_s.include?("undid everything the script had done"),
       err.inspect)
 
+# A call that opens a modal dialog blocked the server until a person dismissed
+# it, and from a timer came back after every dismissal (#140). Refused before
+# anything runs.
+model = fresh_model
+modal = script_file("fresh.rb", "SU_MCP::Build.part(\"A\", [0, 0, 0], [1, 1, 1])\nSketchup.file_new\n")
+err = run(server, "path" => modal, "run_id" => "r-modal")
+check("modal: run_script refuses, naming the call",
+      err.to_s.start_with?("run_script refused: Sketchup.file_new opens a modal dialog"), err.inspect)
+check("modal: run_script ran nothing and kept no record",
+      model.operations.empty? && run(server, "result_of" => "r-modal").to_s.include?("no run r-modal"),
+      [model.operations, run(server, "result_of" => "r-modal")].inspect)
+
+model = fresh_model
+latin1 = script_file("café.rb", "# caf\xE9\nUI.messagebox('done')\n".b)
+err = run(server, "path" => latin1)
+check("modal: found in a script that isn't valid UTF-8",
+      err.to_s.start_with?("run_script refused: UI.messagebox") && model.operations.empty?,
+      [err, model.operations].inspect)
+
+eval_ruby = lambda do |code|
+  begin
+    server.send(:eval_ruby, "code" => code)[:result]
+  rescue StandardError => e
+    e.message
+  end
+end
+[
+  ["Sketchup.open_file(path)", "Sketchup.open_file"],
+  ["UI.start_timer(0.1, false) { Sketchup . file_new }", "Sketchup.file_new"],
+  ["::UI.messagebox('done')", "UI.messagebox"],
+  ["UI.inputbox(['Width'])", "UI.inputbox"],
+  ["UI.savepanel('Save')", "UI.savepanel"],
+  ["UI.openpanel('Open')", "UI.openpanel"],
+  ["UI.select_directory", "UI.select_directory"],
+].each do |code, call|
+  model = fresh_model
+  err = eval_ruby.call(code)
+  check("modal: eval_ruby refuses #{call}, running nothing",
+        err.to_s.start_with?("eval_ruby refused: #{call} opens a modal dialog") && model.operations.empty?,
+        [err, model.operations].inspect)
+end
+model = fresh_model
+result = eval_ruby.call("file_newer = 1; my_UI = 2; file_newer + my_UI")
+check("modal: names that merely contain one still run",
+      result.is_a?(Hash) && result[:value] == 3, result.inspect)
+
 # The time limit of the request is the tool's own when that is longer.
 limit = lambda { |name, args| server.send(:time_limit, "method" => "tools/call", "params" => { "name" => name, "arguments" => args }) }
 check("time limit: run_script's, and time for the summary", limit.call("run_script", "timeout_s" => 300) == 330)

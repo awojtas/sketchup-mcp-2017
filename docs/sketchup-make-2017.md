@@ -51,6 +51,14 @@ So `export_scene` refuses `obj` unless `is_pro?` is true, before calling the exp
 
 No API can cancel a native call that is already running, and `eval_ruby` can still reach one. While a call is stuck, a request on a new connection is refused with error `-32003`, which names the stuck tool and how long it has run, instead of going unanswered. The client reconnects after a read timeout, so its next call gets that refusal. The Ruby Console logs once when the call passes its time limit. Stop/Start Server keeps answering the same way. Quitting SketchUp is still the only way to end the call itself.
 
+### A modal dialog blocks the server, and from a timer it never stops
+
+A dialog is the commonest stuck call, and it needs a person at SketchUp. On 17.2.2555, `Sketchup.file_new` straight after `model.save` returned true, with `modified?` false, still asked "Save changes to <file>.skp?". The call outlived its 60 s limit until the prompt was clicked.
+
+Moving it into `UI.start_timer(0.1, false) { Sketchup.file_new }` is worse. SketchUp fires a one-shot timer again while that timer's dialog is open, so the prompt came back after every Cancel, about 50 times. It stopped only when `UI.stop_timer` was called on every other timer id. The ids aren't sequential, so that meant sweeping a range, which also stops any other extension's timers.
+
+So `eval_ruby` and `run_script` refuse code that names `Sketchup.file_new`, `Sketchup.open_file`, `UI.messagebox`, `UI.inputbox`, `UI.savepanel`, `UI.openpanel` or `UI.select_directory`, and run none of it. The check matches the text, so a call reached through `send` still gets through. Opening, closing and saving documents is left to the user.
+
 ## Ruby API gaps and traps on 2017
 
 Observed on the same install while driving a long modelling session through `eval_ruby`. Each of these produced a wrong result that looked plausible, so they are worth knowing before you spend a call finding them.
