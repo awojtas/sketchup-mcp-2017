@@ -145,15 +145,96 @@ client2.close
 # export. Simulate by re-entering tick from inside a handler.
 puts "\n7b. tick does not re-enter itself"
 reentered = false
-server.define_singleton_method(:accept_new_connections) do
+server.define_singleton_method(:service_clients) do |*args|
   # Stand in for a blocking model.export: the timer fires again mid-call.
-  reentered = true if @in_tick == false
-  server.send(:tick)
+  reentered = true if args.empty? && @in_tick == false
+  args.empty? ? server.send(:tick) : super(*args)
 end
 server.send(:tick)
-server.singleton_class.send(:remove_method, :accept_new_connections)
-check("nested tick was skipped rather than run", !reentered)
+server.singleton_class.send(:remove_method, :service_clients)
+check("nested tick did not service the outer frame's clients", !reentered)
 check("guard released after the call", server.instance_variable_get(:@in_tick) == false)
+
+# --- A call that never returns ---------------------------------------------
+# A native call that never returns (OBJ export on post-trial Make, #124) left
+# every later tick returning on @in_tick: nothing accepted, nothing answered,
+# and Stop/Start couldn't help as neither reset the guard. Issue #133. The
+# client drops its socket after a read timeout and reconnects, so a request
+# made on a new connection must be answered, naming the stuck tool, without
+# being run. Simulate the stuck call as a handler that keeps running timer
+# ticks, as SketchUp does while a blocking native call pumps messages.
+def ask_while_stuck(server, id)
+  late = TCPSocket.new('127.0.0.1', PORT)
+  late.write({ jsonrpc: "2.0", id: id, method: "tools/call",
+               params: { name: "ping", arguments: {} } }.to_json + "\n")
+  late.flush
+  deadline = Time.now + 3
+  while Time.now < deadline
+    server.send(:tick)
+    return [late, late.gets] if IO.select([late], nil, nil, 0.02)
+  end
+  [late, nil]
+end
+
+[[:plain, "while a call is stuck"],
+ [:restart, "after Stop/Start while a call is stuck"]].each do |mode, label|
+  puts "\n7c. A new client is answered #{label}"
+  late = late_reply = nil
+  ran_ping = false
+  server.define_singleton_method(:units_info) do |_args|
+    if mode == :restart
+      stop
+      start
+    end
+    late, late_reply = ask_while_stuck(self, 31)
+    { success: true }
+  end
+  server.define_singleton_method(:handle_tool_call) do |req|
+    ran_ping = true if req["params"] && req["params"]["name"] == "ping" && @in_tick
+    super(req)
+  end
+
+  stuck = TCPSocket.new('127.0.0.1', PORT)
+  stuck.write({ jsonrpc: "2.0", id: 30, method: "tools/call",
+                params: { name: "units_info", arguments: {} } }.to_json + "\n")
+  stuck.flush
+  # A zero limit, so the stuck call is past it at once.
+  limit = server.instance_variable_get(:@request_timeout)
+  server.instance_variable_set(:@request_timeout, 0)
+  before = $log_lines.length
+  outer = pump(server, stuck)
+  server.instance_variable_set(:@request_timeout, limit)
+  server.singleton_class.send(:remove_method, :units_info)
+  server.singleton_class.send(:remove_method, :handle_tool_call)
+  check("a call past its limit is logged once, naming it",
+        $log_lines[before..-1].grep(/Still inside units_info.*past its/).length == 1,
+        $log_lines[before..-1].inspect)
+
+  busy = late_reply ? JSON.parse(late_reply) : nil
+  check("got a reply while the call was still running", !busy.nil?)
+  check("the reply is a busy error",
+        busy && busy["error"] && busy["error"]["code"] == SU_MCP::ERR_BUSY, busy.inspect)
+  check("the reply names the stuck tool",
+        busy && busy["error"]["message"].include?("units_info"), busy.inspect)
+  check("the request was refused, not run", !ran_ping)
+  if mode == :plain
+    check("the stuck call's own reply still arrives once it returns",
+          outer && JSON.parse(outer)["id"] == 30, outer.inspect)
+  end
+  check("guard released after the call", server.instance_variable_get(:@in_tick) == false)
+
+  # Once the call returns, the client that connected meanwhile is served
+  # normally on the same connection.
+  late.write({ jsonrpc: "2.0", id: 32, method: "tools/call",
+               params: { name: "ping", arguments: {} } }.to_json + "\n")
+  late.flush
+  after = pump(server, late)
+  parsed = after ? JSON.parse(after) : nil
+  check("that client is served once the call returns",
+        parsed && parsed["id"] == 32 && parsed["result"], after.inspect)
+  late.close
+  stuck.close
+end
 
 # --- The success path must actually serialise --------------------------------
 # Every check above drives error paths or metadata calls. Hash#compact (Ruby

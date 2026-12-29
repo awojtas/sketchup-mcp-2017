@@ -19,6 +19,7 @@ module SU_MCP
   ERR_TRANSPORT     = -32000
   ERR_TIMEOUT       = -32001
   ERR_RUBY_EXC      = -32002
+  ERR_BUSY          = -32003  # refused, not run: an earlier call is still running
 
   # Log levels
   LOG_DEBUG = 0
@@ -55,8 +56,10 @@ module SU_MCP
       @running     = false
       @timer_id    = nil
       @clients     = []   # array of {sock:, buffer:, id: }
+      @waiting     = []   # clients accepted while a call is running; see answer_busy
       @next_cid    = 1
       @in_tick     = false
+      @busy        = nil  # {tool:, started:, limit:} of the request being handled
       @log_level   = parse_log_level(ENV['SKETCHUP_MCP_LOG_LEVEL'] || 'INFO')
       # SketchUp's Ruby Console exposes no read API -- Sketchup::Console has no
       # :text, :history or :to_a -- so console output cannot be retrieved
@@ -149,6 +152,10 @@ module SU_MCP
 
         @timer_id = UI.start_timer(POLL_INTERVAL, true) { tick }
         info "Server listening on port #{@port} (timeout=#{@request_timeout}s, eval_timeout=#{@eval_timeout}s, log_level=#{LOG_NAMES[@log_level]})"
+        if @in_tick
+          warn "Still inside #{busy_description}: requests are answered as busy " \
+               "until it returns. If it never does, quit SketchUp to recover."
+        end
       rescue StandardError => e
         error "Startup failed: #{e.message}"
         error e.backtrace.first(5).join("\n")
@@ -163,10 +170,13 @@ module SU_MCP
       UI.stop_timer(@timer_id) if @timer_id
       @timer_id = nil
 
-      @clients.each do |c|
+      (@clients + @waiting).each do |c|
         begin c[:sock].close rescue nil end
       end
-      @clients.clear
+      # Replaced, not cleared: a call stuck in native code may still be
+      # iterating the old list in an outer tick.
+      @clients = []
+      @waiting = []
 
       @server.close rescue nil
       @server = nil
@@ -185,12 +195,13 @@ module SU_MCP
     #   main.rb:in `export'
     #   main.rb:in `perform_export' <- still blocked in the first call
     #
-    # @clients is then mutated from two stack frames at once, and a client can
-    # be serviced or dropped while an outer frame still holds it. Skipping the
-    # tick is correct: the timer fires again in 100ms.
+    # Running it again would mutate @clients from two stack frames at once, and
+    # a client could be serviced or dropped while an outer frame still holds
+    # it. So a nested tick only answers clients that connected since; see
+    # answer_busy.
     def tick
       return unless @running
-      return if @in_tick
+      return answer_busy if @in_tick
 
       @in_tick = true
       begin
@@ -198,13 +209,54 @@ module SU_MCP
         service_clients
       ensure
         @in_tick = false
+        # Clients that connected while the call ran join the normal loop.
+        @clients.concat(@waiting)
+        @waiting = []
       end
     rescue StandardError => e
       error "tick error: #{e.message}"
       error e.backtrace.first(5).join("\n")
     end
 
-    def accept_new_connections
+    # A nested tick: the outer one is still inside a call. A native call that
+    # never returns (OBJ export on Make, a modal dialog from eval_ruby) can't be
+    # interrupted by Timeout or unwound by Stop/Start, and used to leave every
+    # client unanswered until SketchUp was quit. The client reconnects after a
+    # read timeout, so answer connections made since, from their own list,
+    # with an error naming the call -- without dispatching anything.
+    def answer_busy
+      report_stuck
+      accept_new_connections(@waiting)
+      service_clients(@waiting, true)
+    end
+
+    def busy_description
+      return "an earlier request" unless @busy
+      "#{@busy[:tool] || 'a request'}, started #{(Time.now - @busy[:started]).round} s ago"
+    end
+
+    # Once per call, so the log shows a call stuck past its limit, and that
+    # timer ticks still fire while it is.
+    def report_stuck
+      return unless @busy && !@busy[:reported]
+      return if Time.now - @busy[:started] < @busy[:limit]
+      @busy[:reported] = true
+      warn "Still inside #{busy_description}, past its #{@busy[:limit]} s limit. " \
+           "A native SketchUp call can't be interrupted; new requests are " \
+           "refused until it returns. If it never does, quit SketchUp."
+    end
+
+    def refuse_busy(sock, request)
+      req_id = request.is_a?(Hash) ? request["id"] : nil
+      warn "Refused #{tool_call(request)[0] || 'request'}: still inside #{busy_description}"
+      send_error(sock, req_id, ERR_BUSY,
+                 "SketchUp is still busy with #{busy_description}, so this " \
+                 "request was not run. A call stuck in SketchUp's native code " \
+                 "can't be interrupted: if it never finishes, quit SketchUp to recover.",
+                 data: { busy_tool: @busy && @busy[:tool] })
+    end
+
+    def accept_new_connections(into = @clients)
       loop do
         ready = IO.select([@server], nil, nil, 0)
         break unless ready
@@ -212,7 +264,7 @@ module SU_MCP
           sock = @server.accept_nonblock
           cid = @next_cid
           @next_cid += 1
-          @clients << { sock: sock, buffer: "".force_encoding(Encoding::BINARY), id: cid }
+          into << { sock: sock, buffer: "".force_encoding(Encoding::BINARY), id: cid }
           # Lifecycle, not per-request chatter: this is how a user confirms the
           # two halves have actually found each other.
           info "Client ##{cid} connected"
@@ -222,16 +274,19 @@ module SU_MCP
       end
     end
 
-    def service_clients
-      @clients.reject! do |c|
+    def service_clients(clients = @clients, busy = false)
+      clients.reject! do |c|
         begin
-          drain_client(c)
+          drain_client(c, busy)
           false  # keep
         rescue EOFError, Errno::ECONNRESET, Errno::EPIPE
           info "Client ##{c[:id]} disconnected"
           begin c[:sock].close rescue nil end
           true   # drop
         rescue StandardError => e
+          # The stuck call's own time limit firing in a nested tick is not
+          # this client's fault; let tick report it.
+          raise if busy && e.is_a?(Timeout::Error)
           error "Client ##{c[:id]} error: #{e.message}"
           begin c[:sock].close rescue nil end
           true
@@ -244,7 +299,7 @@ module SU_MCP
     # Supports two framing modes:
     #   1. Concatenated JSON (accumulate buffer, try parse, on success consume prefix)
     #   2. Newline-delimited JSON (back-compat with v0.1.x clients)
-    def drain_client(client)
+    def drain_client(client, busy = false)
       sock = client[:sock]
 
       loop do
@@ -286,7 +341,7 @@ module SU_MCP
         end
 
         client[:buffer] = client[:buffer].byteslice(consumed, client[:buffer].bytesize - consumed) || "".force_encoding(Encoding::BINARY)
-        handle_and_respond(sock, request)
+        busy ? refuse_busy(sock, request) : handle_and_respond(sock, request)
       end
     end
 
@@ -363,6 +418,7 @@ module SU_MCP
       limit = @request_timeout
       begin
         limit = time_limit(request)
+        @busy = { tool: tool_call(request)[0], started: Time.now, limit: limit }
         response = Timeout::timeout(limit) { handle_jsonrpc_request(request) }
         send_response(sock, response)
       rescue Timeout::Error
@@ -372,20 +428,27 @@ module SU_MCP
         error "Handler error: #{e.class}: #{e.message}"
         error e.backtrace.first(5).join("\n")
         send_error(sock, req_id, ERR_INTERNAL, e.message, backtrace: e.backtrace.first(5))
+      ensure
+        @busy = nil
       end
     end
 
-    # eval_ruby and run_script take a time limit of their own, and the
-    # request's would otherwise cut a longer one short at 60 s.
-    def time_limit(request)
-      return @request_timeout unless request.is_a?(Hash)
+    # [tool name, arguments] of a request in either format.
+    def tool_call(request)
+      return [nil, {}] unless request.is_a?(Hash)
 
       if request["command"]
         name, args = request["command"], request["parameters"]
       elsif request["params"].is_a?(Hash)
         name, args = request["params"]["name"], request["params"]["arguments"]
       end
-      args = {} unless args.is_a?(Hash)
+      [name, args.is_a?(Hash) ? args : {}]
+    end
+
+    # eval_ruby and run_script take a time limit of their own, and the
+    # request's would otherwise cut a longer one short at 60 s.
+    def time_limit(request)
+      name, args = tool_call(request)
       own = case name
             when "eval_ruby"
               t = args["timeout"] || @eval_timeout
@@ -2245,9 +2308,9 @@ module SU_MCP
         when "obj"
           # OBJ is a Pro exporter. On Make 2017 without Pro, model.export does
           # not fail: it blocks in native code with no file and no dialog, and
-          # every later tick then skips on @in_tick, so the server is wedged
-          # until SketchUp is quit. Refuse before calling it. is_pro? is true on
-          # Pro and during Make's Pro trial, when the export does work.
+          # the server can only answer "busy" until SketchUp is quit. Refuse
+          # before calling it. is_pro? is true on Pro and during Make's Pro
+          # trial, when the export does work.
           unless (Sketchup.is_pro? rescue nil) == true
             raise "OBJ export needs SketchUp Pro, and on SketchUp Make it " \
                   "hangs SketchUp instead of failing. Export dae (COLLADA) " \

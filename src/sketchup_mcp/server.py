@@ -33,6 +33,8 @@ PROTOCOL = 19
 
 # The extension's error code when a request outlasts its time limit.
 ERR_TIMEOUT = -32001
+# Refused, not run, because an earlier call is still running.
+ERR_BUSY = -32003
 
 # Stamped from the release tag at install time, so it can't drift from it.
 try:
@@ -155,6 +157,11 @@ class SketchupConnection:
                 "params": {"name": "ping", "arguments": {}}}
         self.sock.sendall((json.dumps(ping) + "\n").encode("utf-8"))
         reply = self._read_until_json(timeout)
+        # Busy, while an earlier call is stuck, says nothing about the version,
+        # so pass it on rather than report a mismatch.
+        err = reply.get("error") or {}
+        if err.get("code") == ERR_BUSY:
+            raise SketchupRubyError(err.get("message", "Unknown error"), code=err.get("code"))
         info = (reply.get("result") or {}).get("structured") or {}
         if info.get("protocol") != PROTOCOL:
             raise SketchupIncompatibleError(info.get("protocol"), info.get("version"))

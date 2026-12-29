@@ -30,9 +30,10 @@ def check(label, ok, detail=""):
 class FakeExtension:
     """Answers ping; counts tool calls, and answers them unless told not to."""
 
-    def __init__(self, answers=True, answers_ping=True, drop_first=False):
+    def __init__(self, answers=True, answers_ping=True, drop_first=False, busy=False):
         self.answers = answers
         self.answers_ping = answers_ping
+        self.busy = busy
         self.drop_first = drop_first
         self.pings = 0
         self.calls = []
@@ -52,6 +53,13 @@ class FakeExtension:
         try:
             for line in conn.makefile("r"):
                 request = json.loads(line)
+                # The extension while an earlier call is stuck: every request
+                # is refused, unrun, naming that call.
+                if self.busy:
+                    self.pings += request["params"]["name"] == "ping"
+                    error = {"code": -32003, "message": "SketchUp is still busy with export_scene, started 90 s ago"}
+                    conn.sendall((json.dumps({"jsonrpc": "2.0", "id": request["id"], "error": error}) + "\n").encode())
+                    continue
                 if request["params"]["name"] == "ping":
                     self.pings += 1
                     if self.answers_ping:
@@ -97,6 +105,14 @@ def main():
     check("and the call never sent", busy.calls == [], repr(busy.calls))
     check("doesn't say the call may be running",
           isinstance(err, client.SketchupTimeoutError) and "may still be running" not in str(err), repr(err))
+
+    print("\na SketchUp still stuck in an earlier call")
+    stuck = FakeExtension(busy=True)
+    err = send(stuck, "get_selection")
+    check("is asked once", stuck.pings == 1, repr(stuck.pings))
+    check("passes on the busy error naming the stuck call, not a version mismatch",
+          isinstance(err, client.SketchupRubyError) and "export_scene" in str(err)
+          and getattr(err, "code", None) == -32003, repr(err))
 
     print("\na dropped connection")
     dropped = FakeExtension(drop_first=True)

@@ -65,7 +65,7 @@ tick error: execution expired
   (mcp eval_ruby):2:in `open_file'
 ```
 
-Worse, a modal dialog wedges the socket loop until a human dismisses it, so the agent cannot recover on its own. Opening and closing documents is the user's job — ask, don't drive it.
+Worse, a modal dialog blocks the call until a human dismisses it, so the agent cannot recover on its own. Meanwhile, requests on a new connection, which the client opens after a read timeout, are refused with a busy error naming the stuck tool. Opening and closing documents is the user's job — ask, don't drive it.
 
 ### SketchUp silently reverts some edits
 
