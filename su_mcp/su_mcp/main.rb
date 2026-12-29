@@ -284,6 +284,9 @@ module SU_MCP
           begin c[:sock].close rescue nil end
           true   # drop
         rescue StandardError => e
+          # The stuck call's own time limit firing in a nested tick is not
+          # this client's fault; let tick report it.
+          raise if busy && e.is_a?(Timeout::Error)
           error "Client ##{c[:id]} error: #{e.message}"
           begin c[:sock].close rescue nil end
           true
