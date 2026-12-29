@@ -15,6 +15,7 @@ module Geom
     attr_reader :x, :y, :z
     def initialize(x, y, z); @x, @y, @z = x.to_f, y.to_f, z.to_f; end
     def offset(v, d); Point3d.new(x + v.x * d, y + v.y * d, z + v.z * d); end
+    def distance(o); Math.sqrt((x - o.x)**2 + (y - o.y)**2 + (z - o.z)**2); end
     def to_a; [x, y, z]; end
   end
 
@@ -404,6 +405,19 @@ loop_ok = chains.length == 1 && chains[0].length == 4 &&
           chains[0].each_cons(2).all? { |(_, b), (c, _)| b.to_a == c.to_a } &&
           chains[0].last[1].to_a == chains[0].first[0].to_a
 check("a closed loop of edges is one path, end to end", loop_ok, chains.map { |c| c.map { |s| s.map(&:to_a) } }.inspect)
+
+# Follow Me mitres the start of a loop cleanly only when the closing edge
+# points into that corner, so a loop is restarted to close with its first edge.
+ring = [pt[0, 0, 2], pt[10, 0, 2], pt[10, 5, 2], pt[0, 5, 2]]
+square = (0..3).map { |i| [ring[i], ring[(i + 1) % 4]] }
+fake_edge = lambda { |from, to| Struct.new(:start, :end).new(Struct.new(:position).new(from), Struct.new(:position).new(to)) }
+[[ring[0], ring[1]], [ring[1], ring[0]]].each do |from, to|
+  closed = server.send(:close_with_first, square, fake_edge[from, to])
+  joined = closed.each_cons(2).all? { |(_, b), (c, _)| b.to_a == c.to_a } && closed.last[1].to_a == closed.first[0].to_a
+  check("a loop whose first edge points #{from.to_a} -> #{to.to_a} closes with it, that way round",
+        closed.length == 4 && joined && closed.last.map(&:to_a) == [from.to_a, to.to_a],
+        closed.map { |s| s.map(&:to_a) }.inspect)
+end
 
 # Two edges meeting at a corner, plus one on its own.
 open_run = [[pt[0, 0, 2], pt[10, 0, 2]], [pt[0, 5, 2], pt[0, 0, 2]], [pt[0, 0, 0], pt[10, 0, 0]]]

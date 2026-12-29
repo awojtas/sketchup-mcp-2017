@@ -94,6 +94,15 @@ end
 
 Drawing a chamfer triangle on the end face of a box edge and calling `profile.followme([edge])` returns `true` and cuts the sweep, but the profile face stays behind at the start, still in the end face's plane. Its two outer edges then have one face each and the cut line has three, so the solid is non-manifold. Erase that face, then any of its edges left with no faces.
 
+### `followme` does not mitre a closed loop where it starts
+
+Along a closed loop of edges, the corner where the path starts and ends is not mitred. What is left there depends on the direction of the **closing edge itself** (`edge.start` to `edge.end`), not on the order you pass the edges in or which way the loop turns:
+
+- If the closing edge points into the start corner, its sweep stops square against the first edge's sweep. That leaves a small lump, d³/6 for a chamfer, capped by a stray face in the closing profile's plane.
+- If it points away, the corner is left broken: open edges and a non-manifold solid.
+
+`chamfer_edges` and `fillet_edges` start a loop so that the closing edge points into the corner. Then they extend the closing sweep's surface from the cap to the mitre plane and erase the lump's faces.
+
 ### `BoundingBox` accessors are not named after the axes
 
 `#width` is X, but **`#height` is Y and `#depth` is Z**. Reading `height` as the vertical extent gives a confidently wrong answer for any model that isn't a cube.
@@ -153,5 +162,5 @@ Still to confirm on a real install:
 4. `eval_ruby` raising an error — does it propagate cleanly rather than killing the connection?
 5. The v2.0.0 tools: `batch`, `snapshot`, `measure`, `select`, `list_definitions`, `list_instances`, `units_info`, `undo_last`, `transaction`.
 6. macOS Make 2017 — untried. The `tmpdir` fix is macOS-specific and unexercised.
-7. `chamfer_edges` and `fillet_edges` — the profile left at the start of the sweep is now erased, but that fix has not been run yet. Do one edge, a run of two, and a closed loop of four top edges each leave a manifold solid, with mitred corners on the loop?
+7. `chamfer_edges` and `fillet_edges` through the client. One edge, a run of two, and closed loops were all checked on Make 2017 by running the changed methods directly. Do they also give manifold, fully mitred solids through the tools?
 8. `snapshot` with `view` and `zoom` — is the render framed, or does it catch the previous camera mid-transition?
