@@ -49,6 +49,8 @@ After the trial it does not fail cleanly. Re-tested in December 2026 on the same
 
 So `export_scene` refuses `obj` unless `is_pro?` is true, before calling the exporter, and points to `dae`. COLLADA exported fine in the same session.
 
+No API can cancel a native call that is already running, and `eval_ruby` can still reach one. While a call is stuck, a request on a new connection is refused with error `-32003`, which names the stuck tool and how long it has run, instead of going unanswered. The client reconnects after a read timeout, so its next call gets that refusal. The Ruby Console logs once when the call passes its time limit. Stop/Start Server keeps answering the same way. Quitting SketchUp is still the only way to end the call itself.
+
 ## Ruby API gaps and traps on 2017
 
 Observed on the same install while driving a long modelling session through `eval_ruby`. Each of these produced a wrong result that looked plausible, so they are worth knowing before you spend a call finding them.
