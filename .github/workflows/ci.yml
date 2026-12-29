@@ -47,6 +47,9 @@ jobs:
       - name: Reference image tests
         run: ruby tests/test_reference_image.rb
 
+      - name: Layer visibility tests
+        run: ruby tests/test_layer_visibility.rb
+
       - name: Operation nesting tests
         run: ruby tests/test_operations.rb
 

@@ -91,6 +91,16 @@ def main():
         check(f"{tool.__name__}: off by default, on when asked",
               "verbose" not in sent[0] and sent[1].get("verbose") is True, repr(sent))
 
+    print("\nset_layer_visibility sends layer or view, as given")
+    sent = []
+    conn = FakeConnection({})
+    conn.send_command = lambda **kw: sent.append(kw["params"]["arguments"]) or {"structured": {}}
+    server.get_sketchup_connection = lambda: conn
+    server.set_layer_visibility(SimpleNamespace(request_id=1), visible=False, view="front")
+    server.set_layer_visibility(SimpleNamespace(request_id=1), visible=True, layer="Dimensions")
+    check("set_layer_visibility: only the arguments passed",
+          sent == [{"visible": False, "view": "front"}, {"visible": True, "layer": "Dimensions"}], repr(sent))
+
     print("\ndowel plugs reach the extension only when asked for")
     sent = []
     conn = FakeConnection({})
