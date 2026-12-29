@@ -5327,6 +5327,28 @@ module SU_MCP
         max: bb.max.to_a.map { |v| (v.to_f * 25.4).round(1) } }
     end
 
+    # A .skp opens with two UTF-16LE strings, each after FF FE FF and a
+    # length byte -- "SketchUp Model", then the version, "{17.2.2555}" --
+    # and then the model's GUID, its only copy in the file.
+    def give_skp_new_guid(path)
+      magic = "\xFF\xFE\xFF\x0E".b + "SketchUp Model".encode("UTF-16LE").b
+      head = File.binread(path, 256) || ""
+      at = magic.bytesize
+      unless head.start_with?(magic) && head.byteslice(at, 3) == "\xFF\xFE\xFF".b &&
+             head.getbyte(at + 3) && head.getbyte(at + 3) < 0xFF
+        raise "compare_skp: #{path} doesn't start like a SketchUp file, so its copy can't be given a GUID of its own"
+      end
+      at += 4 + 2 * head.getbyte(at + 3)
+      raise "compare_skp: #{path} is cut short" if head.bytesize < at + 16
+      guid = Random.new.bytes(16)
+      guid.setbyte(7, (guid.getbyte(7) & 0x0F) | 0x40) # version 4, stored little-endian
+      guid.setbyte(8, (guid.getbyte(8) & 0x3F) | 0x80)
+      File.open(path, "r+b") do |f|
+        f.seek(at)
+        f.write(guid)
+      end
+    end
+
     # compare_skp({ "path": "C:/builds/bench.skp", "container_id": 123 })
     def compare_skp(params)
       params ||= {}
@@ -5351,8 +5373,9 @@ module SU_MCP
       there_rows = nil
       cleanup = nil
       # SketchUp won't load the open model's own file into itself, which is
-      # just what's wanted straight after model.save, so load a copy. Same
-      # basename, so the definition is named as the file would make it.
+      # just what's wanted straight after model.save, so load a copy with a
+      # GUID of its own: it refuses by GUID, so a byte copy is refused too.
+      # Same basename, so the definition is named as the file would make it.
       # identical? rather than a string compare: case, 8.3 names, links.
       copy_dir = nil
       source = path
@@ -5364,7 +5387,10 @@ module SU_MCP
       # what it loaded either way, so a failure needn't abort it.
       own = begin_operation(model, "MCP compare_skp")
       begin
-        FileUtils.cp(path, source) if copy_dir
+        if copy_dir
+          FileUtils.cp(path, source)
+          give_skp_new_guid(source)
+        end
         loaded = model.definitions.load(source)
         raise "compare_skp: SketchUp could not read #{path}. A file saved by a SketchUp newer than 2017 must be saved back to 2017 format first." unless loaded
         # load hands back a definition already in the model rather than reading
