@@ -2,6 +2,34 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.3.0] — 2026-12-30
+
+Everything merged since v3.2.0. **Update both the extension (`.rbz`) and
+the client.** `PROTOCOL` goes from 20 to 23, and a client refuses to run
+tools against an extension whose number differs.
+
+### Added
+
+- **`use_active_model`.** Moves the session to whichever model is active
+  in SketchUp now. Call it only once the user says to work on that model.
+- **`set_layer_visibility`.** Shows or hides one layer, named by `layer`
+  or by the `view` whose `add_reference_image` photos it holds, in one
+  undo step that joins a batch or transaction. An unknown name is refused
+  with the model's layers listed. Layer0 and the current layer can't be
+  hidden.
+
+### Changed
+
+- Every tool call is refused before it runs when the active model isn't
+  the one the session started on. On Windows SketchUp acts on whichever
+  model's window has focus, so a call meant for one model could edit
+  another. The extension names the active model on `ping` and in every
+  result.
+- `add_reference_image` puts each view's photos on a layer of their own,
+  `Reference images: <view>`, instead of one shared `Reference images`
+  layer, so hiding the photo that covers the opposite view leaves the
+  others showing. The result's `layer` field names the new layer.
+
 ## [3.2.0] — 2026-12-30
 
 Everything merged since v3.1.0. **Update both the extension (`.rbz`) and
