@@ -55,7 +55,11 @@ No API can cancel a native call that is already running, and `eval_ruby` can sti
 
 A dialog is the commonest stuck call, and it needs a person at SketchUp. On 17.2.2555, `Sketchup.file_new` straight after `model.save` returned true, with `modified?` false, still asked "Save changes to <file>.skp?". The call outlived its 60 s limit until the prompt was clicked.
 
+The save was the cause. `model.save` inside an open operation clears `modified?`, but committing or aborting that operation sets it again, and `eval_ruby` runs inside one by default. A save outside any operation stays clean, and `file_new` then opens the template without a prompt. `Model#close(true)` never prompts at all: on Windows it discards unsaved changes and does File > New, keeping the same `Model` object. The `new_model` tool uses it, saving first when asked.
+
 Moving it into `UI.start_timer(0.1, false) { Sketchup.file_new }` is worse. SketchUp fires a one-shot timer again while that timer's dialog is open, so the prompt came back after every Cancel, about 50 times. It stopped only when `UI.stop_timer` was called on every other timer id. The ids aren't sequential, so that meant sweeping a range, which also stops any other extension's timers.
+
+Re-tested with `UI.messagebox` in the block: 21 fires in 3 s, capped at 50 nested boxes, while the server kept answering. `UI.stop_timer` on the timer's own id stopped it. So the timers that `eval_ruby` and `run_script` code start are tracked by id: a one-shot one stops itself as it fires, and `stop_timers` stops the rest. The boxes already open can be closed from inside SketchUp by posting `WM_CLOSE` to the process's `#32770` windows through Fiddle, which works even when the agent's shell can't see SketchUp's desktop.
 
 So `eval_ruby` and `run_script` refuse code that names `Sketchup.file_new`, `Sketchup.open_file`, `UI.messagebox`, `UI.inputbox`, `UI.savepanel`, `UI.openpanel` or `UI.select_directory`, and run none of it. The check matches the text, so a call reached through `send` still gets through. Opening, closing and saving documents is left to the user.
 

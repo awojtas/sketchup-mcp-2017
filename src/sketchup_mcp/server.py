@@ -29,7 +29,7 @@ logger = logging.getLogger("SketchupMCPServer")
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 19
+PROTOCOL = 20
 
 # The extension's error code when a request outlasts its time limit.
 ERR_TIMEOUT = -32001
@@ -1209,7 +1209,10 @@ def eval_ruby(
     `UI.messagebox`, `UI.inputbox`, `UI.savepanel`, `UI.openpanel` or
     `UI.select_directory` is refused unrun: a modal blocks SketchUp until a
     person dismisses it, and from `UI.start_timer` it keeps coming back.
-    Opening, closing and saving documents is the user's job: ask them.
+    For a fresh empty model use `new_model`; opening other documents is the
+    user's job: ask them. Saving here leaves the model modified once this
+    call's operation closes. Timers this code starts are stopped by
+    `stop_timers`, and a one-shot one fires only once.
 
     Boolean/solid operations: prefer the `solid_op` tool. `Group#subtract`
     subtracts the RECEIVER from the ARGUMENT, which reads backwards, and both
@@ -1681,6 +1684,42 @@ def compare_skp(ctx: Context, path: str, container_id: Optional[int] = None) -> 
     if container_id is not None:
         args["container_id"] = container_id
     return _call(ctx, "compare_skp", args, timeout=LONG_TIMEOUT)
+
+
+@mcp.tool()
+def new_model(ctx: Context, unsaved: Optional[str] = None) -> str:
+    """Replace the open model with a fresh one from the default template, never prompting.
+
+    `Sketchup.file_new` asks "Save changes?" on a modified model and blocks
+    every tool until someone answers. A model saved from eval_ruby counts as
+    modified again once eval_ruby's operation closes, so save through this
+    tool instead. Windows only; refused inside batch or a transaction.
+
+    Args:
+        unsaved: what to do with unsaved changes. "save" saves the model to
+                 its own file first (refused for a never-saved model);
+                 "discard" drops them. Omitted, a modified model is refused
+                 and nothing happens.
+
+    Returns previous_path, saved, discarded, the template used, and the new
+    model's entity count.
+    """
+    args: Dict[str, Any] = {}
+    if unsaved is not None:
+        args["unsaved"] = unsaved
+    return _call(ctx, "new_model", args, timeout=LONG_TIMEOUT)
+
+
+@mcp.tool()
+def stop_timers(ctx: Context) -> str:
+    """Stop every UI timer started by eval_ruby or run_script code.
+
+    For a timer that keeps firing, a repeating one or one whose block raises
+    a dialog. Other extensions' timers and the server's own are untouched.
+    One-shot timers from that code already stop themselves as they fire.
+    Returns the ids stopped.
+    """
+    return _call(ctx, "stop_timers")
 
 
 @mcp.tool()

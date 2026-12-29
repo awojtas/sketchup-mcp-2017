@@ -41,7 +41,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 19
+    PROTOCOL = 20
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -646,6 +646,10 @@ module SU_MCP
           cut_list(args)
         when "compare_skp"
           compare_skp(args)
+        when "new_model"
+          new_model(args)
+        when "stop_timers"
+          stop_timers(args)
         when "select"
           select_entities(args)
         when "units_info"
@@ -5556,6 +5560,73 @@ module SU_MCP
       }
     end
 
+    # new_model({ "unsaved": "save" | "discard" })
+    #
+    # Sketchup.file_new asks "Save changes?" whenever the model is modified,
+    # and a save made inside an open operation leaves it modified again once
+    # that operation commits or aborts, which is how a model eval_ruby had just
+    # saved still prompted (#140). Model#close(true) never asks: on Windows it
+    # discards what isn't saved and starts File > New from the default
+    # template, keeping the same Model object. Verified on 17.2.2555 (#141).
+    def new_model(params)
+      params ||= {}
+      reject_unknown_params!(params, %w[unsaved], "new_model")
+      model = Sketchup.active_model
+      raise "No active model" unless model
+      unsaved = params["unsaved"]
+      unless unsaved.nil? || %w[save discard].include?(unsaved)
+        raise "new_model: unsaved must be \"save\" or \"discard\", not #{unsaved.inspect}"
+      end
+      # On macOS close shuts the window instead, which hasn't been tried.
+      unless Sketchup.platform == :platform_win
+        raise "new_model is only verified on Windows, where closing the model " \
+              "starts a new one. Ask the user to start a new model."
+      end
+      if @outer_operation
+        raise "new_model can't run inside a batch, transaction or script: the " \
+              "open operation would be thrown away with the model."
+      end
+
+      previous = model.path.to_s
+      saved = false
+      if model.modified?
+        case unsaved
+        when nil
+          raise "new_model: the model has unsaved changes. Pass unsaved: \"save\" " \
+                "to save them first, or \"discard\" to drop them. Nothing was done."
+        when "save"
+          if previous.empty?
+            raise "new_model: the model has never been saved, so there is no file " \
+                  "to save it to. Ask the user where, or pass unsaved: \"discard\". " \
+                  "Nothing was done."
+          end
+          raise "new_model: saving #{previous} failed. Nothing else was done." unless model.save
+          saved = true
+        end
+      end
+      discarded = model.modified?
+      model.close(true)
+      fresh = Sketchup.active_model
+      {
+        success: true,
+        result: {
+          previous_path: previous.empty? ? nil : previous,
+          saved: saved,
+          discarded: discarded,
+          template: (Sketchup.template rescue nil),
+          entities: fresh ? fresh.entities.length : nil
+        }
+      }
+    end
+
+    # stop_timers({})
+    def stop_timers(params)
+      reject_unknown_params!(params || {}, [], "stop_timers")
+      ids = CodeTimers.ids.keys
+      ids.each { |id| UI.stop_timer(id) }
+      { success: true, result: { stopped: ids } }
+    end
+
     # transaction({ "action": "start"|"commit"|"abort", "name": "...", "disable_ui": true })
     # Gives the client explicit control over undo boundaries when not using
     # the auto-wrap in eval_ruby / batch.
@@ -5691,10 +5762,53 @@ module SU_MCP
       raise "#{tool} refused: #{call.gsub(/\s+/, '')} opens a modal dialog, which " \
             "blocks this server until someone at SketchUp dismisses it, and " \
             "from a UI.start_timer block SketchUp raises it again after every " \
-            "dismissal. Nothing was run. Opening, closing and saving documents " \
-            "is the user's job: ask them. Return a message in the result " \
-            "instead of showing one."
+            "dismissal. Nothing was run. For a fresh empty model use the " \
+            "new_model tool; opening other documents is the user's job: ask " \
+            "them. Return a message in the result instead of showing one."
     end
+
+    # Timers started by the code eval_ruby and run_script run, and by those
+    # timers' own blocks, kept by id so stop_timers can stop just these.
+    # SketchUp fires a one-shot timer again while its block is still running
+    # under a modal dialog, about 50 deep on 17.2.2555 (#141), so a one-shot
+    # one stops itself as it fires. Prepended to UI, it changes nothing for
+    # anyone else's timers, the server's poll timer included.
+    module CodeTimers
+      @ids ||= {}
+      @depth ||= 0
+
+      class << self
+        attr_reader :ids
+
+        def tracking
+          @depth += 1
+          yield
+        ensure
+          @depth -= 1
+        end
+
+        def tracking?
+          @depth > 0
+        end
+      end
+
+      def start_timer(interval, repeat = false, &block)
+        return super unless block && CodeTimers.tracking?
+        id = nil
+        id = super(interval, repeat) do |*a|
+          UI.stop_timer(id) if id && !repeat
+          CodeTimers.tracking { block.call(*a) }
+        end
+        CodeTimers.ids[id] = repeat
+        id
+      end
+
+      def stop_timer(id)
+        CodeTimers.ids.delete(id)
+        super
+      end
+    end
+    UI.singleton_class.send(:prepend, CodeTimers)
 
     # What evaluate raises: the code's own error, what it printed first, and
     # whether the operation was undone. undone is true when it was evaluate's
@@ -5742,7 +5856,7 @@ module SU_MCP
           $stdout = captured
           Build.with_server(self) do
             prepare.call if prepare
-            raw_result = eval_scope.module_eval(code, filename, 1)
+            raw_result = CodeTimers.tracking { eval_scope.module_eval(code, filename, 1) }
           end
         ensure
           $stdout = previous_stdout
