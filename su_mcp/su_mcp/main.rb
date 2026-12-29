@@ -66,7 +66,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 22
+    PROTOCOL = 23
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -702,6 +702,8 @@ module SU_MCP
           place_instance(args)
         when "add_reference_image"
           add_reference_image(args)
+        when "set_layer_visibility"
+          set_layer_visibility(args)
         when "check_model"
           check_model(args)
         when "eval_ruby"
@@ -1762,6 +1764,77 @@ module SU_MCP
           end
         end
       end
+    end
+
+    # set_layer_visibility({ "layer": "Dimensions", "visible": false })
+    # set_layer_visibility({ "view": "front", "visible": false })
+    #
+    # view names add_reference_image's layer for that view. Layer0 is refused
+    # for hiding because SketchUp 2017 ignores it without a word, and the
+    # current layer because new geometry lands on it and would vanish as it
+    # was drawn -- SketchUp's own Layers dialog refuses both.
+    def set_layer_visibility(params)
+      model = Sketchup.active_model
+      raise "No active model" unless model
+
+      reject_unknown_params!(params, %w[layer view visible], "set_layer_visibility")
+      visible = params["visible"]
+      unless visible == true || visible == false
+        raise "visible must be true or false, got #{visible.inspect}"
+      end
+      name = params["layer"]
+      view = params["view"]
+      if name.nil? == view.nil?
+        raise "Pass layer (a layer's name) or view (whose reference photos), " \
+              "not #{name.nil? ? 'neither' : 'both'}"
+      end
+      unless view.nil?
+        view = view.to_s.downcase
+        if view == "iso" || !STANDARD_VIEWS.key?(view)
+          raise "view must be one of #{(STANDARD_VIEWS.keys - ['iso']).join(', ')}, " \
+                "as add_reference_image takes it, got #{params['view'].inspect}"
+        end
+        name = "#{REFERENCE_LAYER}: #{view}"
+      end
+      # A number would index Layers rather than name a layer.
+      unless name.is_a?(String) && !name.empty?
+        raise "layer must be a layer's name, got #{name.inspect}"
+      end
+
+      layers = model.layers
+      layer = layers[name]
+      unless layer
+        hint = view ? " No photo has been placed for that view with add_reference_image." : ""
+        raise "No layer named #{name.inspect}, so nothing was changed.#{hint} " \
+              "Layers in this model: #{layers.map { |l| l.name.inspect }.join(', ')}."
+      end
+      unless visible
+        if layer == layers[0]
+          raise "#{layer.name} is the default layer and can't be hidden: SketchUp " \
+                "ignores it. Hide the layers drawn over it instead."
+        end
+        if layer == model.active_layer
+          raise "#{layer.name} is the current layer and can't be hidden: new " \
+                "geometry is drawn on it. Make another layer current first."
+        end
+      end
+
+      changed = layer.visible? != visible
+      if changed
+        own = nil
+        committed = false
+        begin
+          own = begin_operation(model, "MCP set_layer_visibility")
+          layer.visible = visible
+          model.commit_operation if own
+          committed = true
+        ensure
+          fail_operation(model, own, "set_layer_visibility") unless committed
+        end
+      end
+      { success: true,
+        result: { layer: layer.name, visible: layer.visible?, changed: changed,
+                  layers: layers.map { |l| { name: l.name, visible: l.visible? } } } }
     end
 
     # Create several primitives in one call and one undo step.

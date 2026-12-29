@@ -29,7 +29,7 @@ logger = logging.getLogger("SketchupMCPServer")
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 22
+PROTOCOL = 23
 
 # The extension's error code when a request outlasts its time limit.
 ERR_TIMEOUT = -32001
@@ -1102,7 +1102,7 @@ def add_reference_image(ctx: Context, path: str, width: float,
 
     The photo goes in a locked group at the top level of the model, on a
     layer for its view: "Reference images: front", "Reference images: back"
-    and so on. Hide a layer to take that view's photos out of renders. It is
+    and so on. set_layer_visibility(view=...) hides that view's photos. It is
     not a part, so cut_list and check_model leave it out, but a snapshot
     framed on the whole model frames it too; zoom on the model's ids instead.
 
@@ -1137,6 +1137,33 @@ def add_reference_image(ctx: Context, path: str, width: float,
     if name is not None:
         args["name"] = name
     return _call(ctx, "add_reference_image", args)
+
+
+@mcp.tool()
+def set_layer_visibility(ctx: Context, visible: bool, layer: Optional[str] = None,
+                         view: Optional[str] = None) -> str:
+    """Show or hide one layer, to take what is on it out of snapshots and exports.
+
+    One undo step; inside batch or a transaction it joins theirs. An unknown
+    name is refused with the model's layers listed, never created. Layer0 and
+    the current layer can't be hidden, as in SketchUp's Layers dialog.
+
+    Args:
+        visible: true to show the layer, false to hide it.
+        layer:   the layer's exact name.
+        view:    instead of layer, the view whose add_reference_image photos
+                 to show or hide: "front", "back", "left", "right", "top" or
+                 "bottom". view="front" is layer="Reference images: front".
+
+    Returns the layer, its visibility, whether this call changed it, and every
+    layer's name and visibility.
+    """
+    args: Dict[str, Any] = {"visible": visible}
+    if layer is not None:
+        args["layer"] = layer
+    if view is not None:
+        args["view"] = view
+    return _call(ctx, "set_layer_visibility", args)
 
 
 @mcp.tool()
