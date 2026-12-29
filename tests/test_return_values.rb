@@ -146,9 +146,12 @@ check("inspect stands in for a value JSON can't hold",
       wire[:structured][:value].nil? && wire[:structured][:inspect] == "NaN", wire[:structured].inspect)
 
 puts "\ncheck_model explains only what it found"
+# Faces whose edges each bound only one of them.
+OpenEdge = Struct.new(:faces)
+OpenFace = Struct.new(:edges)
 class OpenPart < Part
   def manifold?; false; end
-  def grep(_klass); [:face] * 4; end
+  def grep(_klass); [OpenFace.new([OpenEdge.new([:a])])] * 4; end
 end
 loose = []
 model.define_singleton_method(:entities) { loose }
@@ -166,7 +169,17 @@ check("clean: under 300 bytes", wire.bytesize < 300, "#{wire.bytesize} bytes")
 verbose = server.send(:check_model, "verbose" => true)[:result]
 check("verbose: every note", notes(verbose).length == 5, notes(verbose).inspect)
 
-loose << OpenPart.new
+# A board holding a screw in a sub-group: SketchUp calls it not manifold, but
+# its own faces close (#130). cut_list counts it as a part, so must this.
+class BoardWithScrew < OpenPart
+  def grep(_klass); [OpenFace.new([OpenEdge.new([:a, :b])])] * 4; end
+end
+loose << BoardWithScrew.new
+found = server.send(:check_model, {})[:result]
+check("a board holding hardware is not an open shell", found[:open_shells][:count] == 0,
+      found[:open_shells].inspect)
+
+loose.replace([OpenPart.new])
 found = server.send(:check_model, {})[:result]
 check("an open shell: its note, and only its note", notes(found) == [:note] && found[:open_shells][:note],
       notes(found).inspect)
