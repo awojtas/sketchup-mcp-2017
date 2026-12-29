@@ -2242,7 +2242,17 @@ module SU_MCP
           end
           
         when "obj"
-          # Export as OBJ file
+          # OBJ is a Pro exporter. On Make 2017 without Pro, model.export does
+          # not fail: it blocks in native code with no file and no dialog, and
+          # every later tick then skips on @in_tick, so the server is wedged
+          # until SketchUp is quit. Refuse before calling it. is_pro? is true on
+          # Pro and during Make's Pro trial, when the export does work.
+          unless (Sketchup.is_pro? rescue nil) == true
+            raise "OBJ export needs SketchUp Pro, and on SketchUp Make it " \
+                  "hangs SketchUp instead of failing. Export dae (COLLADA) " \
+                  "instead, which Make supports."
+          end
+
           export_path = File.join(temp_dir, "#{filename}.obj")
           log "Exporting to OBJ file: #{export_path}"
           
