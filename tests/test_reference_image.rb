@@ -130,14 +130,14 @@ check("  and its top along +Z, from the bottom-left corner at position",
       group.world([0, 150, 0]).inspect)
 check("  facing the front camera, along -Y", near?(group.world([0, 0, 1]), [10, 49, 0]), group.world([0, 0, 1]).inspect)
 check("  locked, on the reference layer, named for the file",
-      group.locked == true && group.layer.name == "Reference images" && group.name == "Reference: daybed front.jpg",
+      group.locked == true && group.layer.name == "Reference images: front" && group.name == "Reference: daybed front.jpg",
       [group.locked, group.layer && group.layer.name, group.name].inspect)
 check("  in one undo step", model.operations == [[:start, "MCP add_reference_image"], [:commit]], model.operations.inspect)
 r = result[:result]
 check("  reports its size in cm and pixels, and the layer",
       result[:success] && result[:id] == 1 && r[:image_id] == 2 && r[:view] == "front" &&
         near?([r[:width_cm], r[:height_cm]], [200, 150]) && r[:pixels] == [1600, 1200] &&
-        r[:layer] == "Reference images" && r[:layer_visible] == true && r[:path] == File.expand_path(photo),
+        r[:layer] == "Reference images: front" && r[:layer_visible] == true && r[:path] == File.expand_path(photo),
       result.inspect)
 
 # For each view: where the image's right edge, top edge and face normal point.
@@ -147,7 +147,10 @@ check("  reports its size in cm and pixels, and the layer",
   "right"  => [[0, 1, 0],  [0, 0, 1],  [1, 0, 0]],
   "top"    => [[1, 0, 0],  [0, 1, 0],  [0, 0, 1]],
   "bottom" => [[-1, 0, 0], [0, 1, 0],  [0, 0, -1]] }.each do |view, (right, up, normal)|
-  _, group = add.call("view" => view.upcase)
+  result, group = add.call("view" => view.upcase)
+  check("#{view}: on its own view's layer, so hiding one view's photos leaves the rest",
+        group.layer.name == "Reference images: #{view}" && result[:result][:layer] == group.layer.name,
+        [group.layer && group.layer.name, result[:result][:layer]].inspect)
   got = [group.world([1, 0, 0]), group.world([0, 1, 0]), group.world([0, 0, 1])]
   check("#{view}: right, up and facing as the #{view} snapshot shows them", near?(got.flatten, [right, up, normal].flatten),
         got.inspect)
@@ -161,10 +164,14 @@ _, group = add.call("name" => "front elevation")
 check("name names the group", group.name == "front elevation", group.name.inspect)
 
 fresh.call
-model.layers.add("Reference images").visible = false
-result = server.send(:add_reference_image, "path" => photo, "width" => 200)
-check("a second photo joins the existing layer, and a hidden one is reported",
+model.layers.add("Reference images: back").visible = false
+result = server.send(:add_reference_image, "path" => photo, "width" => 200, "view" => "back")
+check("a second photo for a view joins that view's layer, and a hidden one is reported",
       model.layers.all.length == 1 && result[:result][:layer_visible] == false, result.inspect)
+result = server.send(:add_reference_image, "path" => photo, "width" => 200, "view" => "front")
+check("  a photo for the opposite view goes on its own layer, visible",
+      model.layers.all.length == 2 && result[:result][:layer] == "Reference images: front" &&
+        result[:result][:layer_visible] == true, result.inspect)
 
 puts "\nrefusals leave nothing behind"
 [[{ "path" => File.join(Dir.tmpdir, "no-such-photo.jpg") }, /No image file at/],

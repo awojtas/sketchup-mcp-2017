@@ -66,7 +66,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 21
+    PROTOCOL = 22
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -1681,8 +1681,10 @@ module SU_MCP
     REFERENCE_FORMATS = %w[.png .jpg .jpeg .bmp .tif .tiff .tga]
 
     # A photo standing square-on to one of snapshot's views, to trace over or
-    # check a recreation against. It goes in a locked group on its own layer so
-    # it can't be dragged by accident and the layer hides every photo at once.
+    # check a recreation against. It goes in a locked group so it can't be
+    # dragged by accident, on a layer per view: a photo placed behind the model
+    # from its own view stands in front of it from the opposite one, so hiding
+    # the front photos must leave the back ones showing.
     def add_reference_image(params)
       model = Sketchup.active_model
       raise "No active model" unless model
@@ -1732,7 +1734,7 @@ module SU_MCP
       group = nil
       begin
         own = begin_operation(model, "MCP add_reference_image")
-        layer = model.layers.add(REFERENCE_LAYER)
+        layer = model.layers.add("#{REFERENCE_LAYER}: #{view_name}")
         # Top level, not active_entities: inside a part open for editing it
         # would join that part's definition, and position would be local.
         group = model.entities.add_group
