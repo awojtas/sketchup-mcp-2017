@@ -64,6 +64,8 @@ tools against an extension whose number differs.
 - `snapshot` creates the target folder and fails when no file is written.
 - A call whose reply timed out is never resent, so a slow tool can't run
   twice. `eval_ruby` and `run_script` are no longer cut short at 60 s.
+- The client no longer re-sends a request when it reads a reply meant for
+  an earlier one, which ran that request twice.
 
 ## [2.0.0] — 2026-04-18
 
