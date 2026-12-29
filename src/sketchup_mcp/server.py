@@ -1443,7 +1443,7 @@ def snapshot(ctx: Context, width: int = 1600, height: int = 1000,
                        around 1000x700 is plenty to inspect a model.
         view: "iso", "front", "back", "left", "right", "top" or "bottom".
               Points the camera for you -- no eye/target maths -- and frames
-              the shot on zoom, or the whole model. Front looks along +Y;
+              the shot on zoom, or everything visible. Front looks along +Y;
               iso is from front-right, above, in perspective; the others are
               orthographic, so they measure true.
         zoom: "extents" (everything visible), "selection", or a list of entity ids
