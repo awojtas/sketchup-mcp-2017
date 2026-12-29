@@ -20,6 +20,31 @@ module SU_MCP
   ERR_TIMEOUT       = -32001
   ERR_RUBY_EXC      = -32002
   ERR_BUSY          = -32003  # refused, not run: an earlier call is still running
+  ERR_MODEL_CHANGED = -32004  # refused, not run: another model is active than the caller expects
+
+  # Names each open model for the life of this SketchUp process, so a call
+  # can be refused when focus has moved to another model's window (#147).
+  #
+  # Model#guid would survive a restart, but it isn't confirmed to hold through
+  # edits on 2017, and a pin that broke on every edit would refuse everything.
+  # The Model object is the same across calls, edits and Save As, and
+  # new_model keeps it too; each window has its own. Holding each model keeps
+  # its object_id from being reused, and the process nonce stops a restarted
+  # SketchUp's keys matching an old pin.
+  module ModelKeys
+    NONCE = "#{Process.pid}.#{Time.now.to_i}" unless defined?(NONCE)
+    @models ||= {}
+
+    def self.key_for(model)
+      @models[model.object_id] ||= model
+      "#{NONCE}-#{model.object_id}"
+    end
+
+    def self.find(key)
+      nonce, _sep, id = key.to_s.rpartition("-")
+      nonce == NONCE ? @models[id.to_i] : nil
+    end
+  end
 
   # Log levels
   LOG_DEBUG = 0
@@ -41,7 +66,7 @@ module SU_MCP
     # Must equal PROTOCOL in src/sketchup_mcp/server.py, which refuses to run
     # tools against an extension reporting another. Raise both whenever a
     # tool's name, arguments, units or result change.
-    PROTOCOL = 20
+    PROTOCOL = 21
 
     # Stated once and referenced from tool descriptions. Lengths crossing the
     # tool boundary are centimetres; SketchUp's own internal unit is inches,
@@ -562,10 +587,47 @@ module SU_MCP
       " (#{text})"
     end
 
+    # The client pins key; guid, title and path are for people to read.
+    def model_identity(model)
+      return nil unless model
+      path = (model.path.to_s rescue "")
+      {
+        key: ModelKeys.key_for(model),
+        guid: (model.guid rescue nil),
+        title: (model.title rescue nil),
+        path: path.empty? ? nil : path
+      }
+    end
+
+    def describe_model(model)
+      title = (model.title.to_s rescue "")
+      path = (model.path.to_s rescue "")
+      name = title.empty? ? "an untitled model" : "\"#{title}\""
+      path.empty? ? name : "#{name} (#{path})"
+    end
+
+    # nil when the active model is the one expected, else why the call is
+    # refused. On Windows the active model follows whichever window has focus.
+    def model_mismatch(expected)
+      active = Sketchup.active_model
+      return nil if active && ModelKeys.key_for(active) == expected
+
+      pinned = ModelKeys.find(expected)
+      was = pinned ? describe_model(pinned) : "the model this session was working on"
+      now = active ? describe_model(active) : "no model"
+      "The active model is now #{now}, not #{was}, so nothing was run or changed. " \
+        "SketchUp acts on whichever model's window has focus. Ask the user to bring " \
+        "#{was} back to the front, or, only once they say they want to work on " \
+        "#{now} instead, call use_active_model."
+    end
+
     def handle_tool_call(request)
       log "Handling tool call: #{request.inspect}"
       tool_name = request["params"]["name"]
       args = request["params"]["arguments"]
+      # Checked before anything runs. Taken out of args so neither the log
+      # line nor the tools' own unknown-parameter checks see it.
+      expected = args.is_a?(Hash) ? args.delete("expect_model") : nil
 
       # One line per tool call at INFO, so the console shows what the agent is
       # doing without turning on DEBUG. Logged on entry rather than completion
@@ -577,6 +639,22 @@ module SU_MCP
       public_name = (tool_name == "boolean_operation") ? "solid_op" : tool_name
       info "tool: #{public_name}#{summarise_args(args)}"
       aborted_before = @outer_aborted
+
+      if expected
+        refusal = model_mismatch(expected)
+        if refusal
+          warn "Refused #{public_name}: #{refusal}"
+          return {
+            jsonrpc: request["jsonrpc"] || "2.0",
+            error: {
+              code: ERR_MODEL_CHANGED,
+              message: refusal,
+              data: { success: false, model: model_identity(Sketchup.active_model) }
+            },
+            id: request["id"]
+          }
+        end
+      end
 
       begin
         result = case tool_name
@@ -680,7 +758,8 @@ module SU_MCP
                 active_section_plane: (Sketchup::Model.instance_methods.include?(:active_section_plane) rescue false),
                 section_planes:       (Sketchup::Entities.instance_methods.include?(:add_section_plane) rescue false)
               },
-              units: UNITS_NOTE
+              units: UNITS_NOTE,
+              model: model_identity(Sketchup.active_model)
             }
           }
         else
@@ -716,7 +795,8 @@ module SU_MCP
               isError: false,
               success: true,
               resourceId: result[:id],
-              structured: payload.is_a?(Hash) ? payload : nil
+              structured: payload.is_a?(Hash) ? payload : nil,
+              model: model_identity(Sketchup.active_model)
               # Hash#compact is Ruby 2.4+; SketchUp 2017 has 2.2.4. reject is
               # equivalent and works everywhere. This line ran on every
               # successful tool call, so getting it wrong broke all of them.

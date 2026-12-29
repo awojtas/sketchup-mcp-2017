@@ -59,6 +59,9 @@ jobs:
       - name: new_model and timer tests
         run: ruby tests/test_new_model.rb
 
+      - name: Model pin tests
+        run: ruby tests/test_model_pin.rb
+
       - name: Export tests
         run: ruby tests/test_export.rb
 
@@ -141,6 +144,9 @@ jobs:
 
       - name: Resend tests
         run: python3 tests/test_resend.py
+
+      - name: Model pin client tests
+        run: python3 tests/test_model_pin.py
 
       - name: Camera matching tests
         run: python3 tests/test_match_camera.py

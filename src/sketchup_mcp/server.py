@@ -29,12 +29,14 @@ logger = logging.getLogger("SketchupMCPServer")
 # Must equal PROTOCOL in su_mcp/su_mcp/main.rb. Raise both whenever a tool's
 # name, arguments, units or result change, so that mismatched halves refuse to
 # work together instead of building the wrong thing.
-PROTOCOL = 20
+PROTOCOL = 21
 
 # The extension's error code when a request outlasts its time limit.
 ERR_TIMEOUT = -32001
 # Refused, not run, because an earlier call is still running.
 ERR_BUSY = -32003
+# Refused, not run, because another model is active than the one pinned.
+ERR_MODEL_CHANGED = -32004
 
 # Stamped from the release tag at install time, so it can't drift from it.
 try:
@@ -104,6 +106,11 @@ class SketchupConnection:
     sock: Optional[socket.socket] = None
     buffer: bytes = b""
     compatible: bool = False
+    # The model this session works on, from the first reply that names one.
+    # Every later call carries its key, and the extension refuses the call if
+    # another model is active (#147). Kept across reconnects; only
+    # use_active_model moves it.
+    pinned_model: Optional[Dict[str, Any]] = None
     _next_id: int = 1
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -166,6 +173,25 @@ class SketchupConnection:
         if info.get("protocol") != PROTOCOL:
             raise SketchupIncompatibleError(info.get("protocol"), info.get("version"))
         self.compatible = True
+        self._pin(info.get("model"))
+
+    def _pin(self, model: Any) -> None:
+        if self.pinned_model is None and isinstance(model, dict) and model.get("key"):
+            self.pinned_model = model
+            logger.info("Working on model %r (%s)", model.get("title"), model.get("key"))
+
+    def use_active_model(self, timeout: Optional[float] = None) -> Dict[str, Any]:
+        """Pin whichever model is active now, replacing the earlier pin."""
+        result = self.send_command("ping", {}, timeout=timeout)
+        info = result.get("structured") or {}
+        if info.get("protocol") != PROTOCOL:
+            raise SketchupIncompatibleError(info.get("protocol"), info.get("version"))
+        model = result.get("model")
+        if not (isinstance(model, dict) and model.get("key")):
+            raise SketchupError("SketchUp reports no active model, so there is nothing to work on.")
+        self.pinned_model = model
+        logger.info("Now working on model %r (%s)", model.get("title"), model.get("key"))
+        return model
 
     # ───── Framing: read until a complete JSON object is in buffer ──────
     def _read_until_json(self, timeout: float) -> Dict[str, Any]:
@@ -301,6 +327,13 @@ class SketchupConnection:
                     self._ensure_connected()
                     if request["params"]["name"] != "ping":
                         self._check_compatible(timeout)
+                        if self.pinned_model is not None:
+                            # A copy: params may be the caller's own dict.
+                            request["params"] = {
+                                **request["params"],
+                                "arguments": {**(request["params"].get("arguments") or {}),
+                                              "expect_model": self.pinned_model["key"]},
+                            }
                     wire = (json.dumps(request) + "\n").encode("utf-8")
                     logger.debug("→ %s (%d bytes, attempt %d)", method, len(wire), attempt + 1)
                     assert self.sock is not None
@@ -325,7 +358,9 @@ class SketchupConnection:
                             backtrace=(err.get("data") or {}).get("backtrace"),
                             code=err.get("code"),
                         )
-                    return response.get("result", {})
+                    result = response.get("result", {})
+                    self._pin(result.get("model"))
+                    return result
 
                 except SketchupServerNotRunningError:
                     raise  # user-actionable, don't retry
@@ -1388,7 +1423,8 @@ def _call(ctx: Context, tool: str, args: Optional[Dict[str, Any]] = None,
         return json.dumps({"success": False, "error": str(e), "kind": "incompatible"})
     except SketchupRubyError as e:
         logger.error("Ruby error: %s", e)
-        return json.dumps({"success": False, "error": str(e), "kind": "ruby_error",
+        kind = "model_changed" if e.code == ERR_MODEL_CHANGED else "ruby_error"
+        return json.dumps({"success": False, "error": str(e), "kind": kind,
                            "backtrace": e.backtrace, "code": e.code})
     except (SketchupTimeoutError, SketchupTransportError) as e:
         logger.error("Transport: %s", e)
@@ -2020,8 +2056,26 @@ def solid_op(ctx: Context, operation: str, target_id: int, tool_id: int,
 
 @mcp.tool()
 def ping(ctx: Context) -> str:
-    """Cheap health check: returns server version and timestamp."""
+    """Cheap health check: returns server version, timestamp and the active model."""
     return _call(ctx, "ping")
+
+
+@mcp.tool()
+def use_active_model(ctx: Context) -> str:
+    """Work on whichever model is active in SketchUp now.
+
+    Every tool call is refused when the active model isn't the one this
+    session started on, as SketchUp acts on whichever model's window has
+    focus. Call this only after the user says they want to work on the newly
+    active model, never just to get past a refusal.
+
+    Returns the model now worked on: its title, path and guid.
+    """
+    try:
+        model = get_sketchup_connection().use_active_model()
+    except SketchupError as e:
+        return json.dumps({"success": False, "error": str(e)})
+    return json.dumps({"success": True, "result": model})
 
 
 def main():
