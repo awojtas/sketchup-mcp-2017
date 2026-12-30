@@ -121,6 +121,8 @@ err = script(server, 'r = SU_MCP::Build.part("Rail", [0, 0, 0], [60, 4, 8]); SU_
 check("bore: a circle off the face's edge is refused, as cut_hole refuses it",
       $profile.nil? && err.to_s.include?("past the edge of the +z face") &&
         model.operations == [[:start, "MCP eval_ruby"], [:abort]], [err, model.operations].inspect)
+check("bore: a refusal before the cut starts still says the script was undone",
+      err.to_s.include?("undid everything the script had done"), err.inspect)
 
 # A failed cut undoes the whole script, once, and says so.
 model = fresh_model
